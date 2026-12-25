@@ -158,10 +158,23 @@ func (d *DockerClient) PullImage(ctx context.Context, imageName string) error {
 	return nil
 }
 
+// LocalImages is the beginning of the names of images that pipelines build. They
+// only exist on the Docker host.
+const LocalImages = "nexusops/"
+
 // EnsureImage makes an image available: it pulls the newest version and falls
-// back to a local image of the same name, for example one that a pipeline has
-// built and that exists in no registry.
+// back to a local image of the same name. Images of pipelines are never pulled:
+// in a public registry the same name can belong to somebody else.
 func (d *DockerClient) EnsureImage(ctx context.Context, imageName string) error {
+	if strings.HasPrefix(imageName, LocalImages) {
+		if _, _, err := d.cli.ImageInspectWithRaw(ctx, imageName); err != nil {
+			if IsNotFound(err) {
+				return fmt.Errorf("docker: the image %s is not on this Docker host; images of pipelines are never pulled", imageName)
+			}
+			return fmt.Errorf("docker: looking for image %s: %w", imageName, err)
+		}
+		return nil
+	}
 	pullErr := d.PullImage(ctx, imageName)
 	if pullErr == nil {
 		return nil

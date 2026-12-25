@@ -47,6 +47,8 @@ type DeploymentConfig struct {
 	HealthRetries int32         `json:"health_retries"`
 	Command       []string      `json:"command,omitempty"`
 	Args          []string      `json:"args,omitempty"`
+	// PullPolicy is left to Kubernetes when it is empty.
+	PullPolicy corev1.PullPolicy `json:"pull_policy,omitempty"`
 }
 
 // ResourceConfig specifies CPU and memory requests/limits.
@@ -465,14 +467,15 @@ func buildDeployment(cfg *DeploymentConfig) (*appsv1.Deployment, error) {
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
 						{
-							Name:           cfg.Name,
-							Image:          cfg.Image,
-							Ports:          containerPorts,
-							Env:            envVars,
-							Resources:      resources,
-							ReadinessProbe: probe,
-							Command:        cfg.Command,
-							Args:           cfg.Args,
+							Name:            cfg.Name,
+							Image:           cfg.Image,
+							ImagePullPolicy: cfg.PullPolicy,
+							Ports:           containerPorts,
+							Env:             envVars,
+							Resources:       resources,
+							ReadinessProbe:  probe,
+							Command:         cfg.Command,
+							Args:            cfg.Args,
 						},
 					},
 				},

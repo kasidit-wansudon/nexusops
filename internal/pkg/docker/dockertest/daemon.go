@@ -64,6 +64,7 @@ type Daemon struct {
 	images     map[string]bool // built locally
 	Started    []string        // images in the order their containers started
 	Builds     []string        // file names of every build context, joined by spaces
+	Pulled     []string        // images somebody asked the registry for
 }
 
 // New starts a stand-in that is stopped at the end of the test.
@@ -112,6 +113,13 @@ func (d *Daemon) Containers() []string {
 	}
 	sort.Strings(images)
 	return images
+}
+
+// AddImage makes an image exist on this host, as if it had been built here.
+func (d *Daemon) AddImage(name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.images[name] = true
 }
 
 // Leftovers returns how many containers, volumes and networks exist.
@@ -192,6 +200,9 @@ func fail(w http.ResponseWriter, status int, message string) {
 func (d *Daemon) handleImages(w http.ResponseWriter, r *http.Request, path string) {
 	if strings.HasSuffix(path, "/create") {
 		image := r.URL.Query().Get("fromImage")
+		d.mu.Lock()
+		d.Pulled = append(d.Pulled, image)
+		d.mu.Unlock()
 		if strings.Contains(image, "missing") || strings.HasPrefix(strings.TrimPrefix(image, "docker.io/"), "nexusops/") {
 			fmt.Fprintln(w, `{"error":"pull access denied, repository does not exist"}`)
 			return

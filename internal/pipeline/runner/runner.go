@@ -15,6 +15,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -566,7 +567,7 @@ func (x *run) buildImage(ctx context.Context, build projectconfig.BuildConfig) e
 
 // ImageName is the name, without tag, of the images built for a project.
 func ImageName(project string) string {
-	return "nexusops/" + project
+	return docker.LocalImages + project
 }
 
 // track records the start and the end of a step.
@@ -653,14 +654,23 @@ func (w *lineWriter) Close() error {
 	return err
 }
 
-// maskSecrets hides the values of the project's variables in the log. Short
-// values are left alone, they would hide ordinary words.
+// maskSecrets hides the values of the project's variables in the log, line by
+// line because the log is written that way. Short values are left alone, they
+// would hide ordinary words. Long values come first: the replacer takes the first
+// that fits, and one value can be the beginning of another.
 func maskSecrets(env map[string]string) *strings.Replacer {
-	var pairs []string
+	var values []string
 	for _, v := range env {
-		if len(v) >= 6 {
-			pairs = append(pairs, v, "***")
+		for _, line := range strings.Split(v, "\n") {
+			if line = strings.TrimSpace(line); len(line) >= 6 {
+				values = append(values, line)
+			}
 		}
+	}
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	pairs := make([]string, 0, 2*len(values))
+	for _, v := range values {
+		pairs = append(pairs, v, "***")
 	}
 	return strings.NewReplacer(pairs...)
 }

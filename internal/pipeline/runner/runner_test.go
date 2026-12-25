@@ -283,3 +283,16 @@ func TestTrigger(t *testing.T) {
 		assert.Equal(t, c.want, triggered(c.t, c.job), c.name)
 	}
 }
+
+func TestMaskSecrets(t *testing.T) {
+	env := map[string]string{
+		"SHORT": "abc123", "LONG": "abc123-and-more", "OTHER": "abc123-and",
+		"KEY": "first line\nsecond line\n", "PORT": "8080",
+	}
+	for range 20 { // the order of a map changes
+		mask := maskSecrets(env)
+		assert.Equal(t, "a *** b *** c ***", mask.Replace("a abc123 b abc123-and-more c abc123-and"))
+		assert.Equal(t, "***", mask.Replace("second line"), "output is masked line by line")
+		assert.Equal(t, "port 8080", mask.Replace("port 8080"))
+	}
+}

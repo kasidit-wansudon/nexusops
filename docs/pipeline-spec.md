@@ -98,7 +98,8 @@ archive. A path that does not exist makes the step fail.
 
 After all stages the Dockerfile is built from the workspace, on the Docker host of the runner. The
 image is called `nexusops/<project>:<first 12 characters of the commit>`. It is not pushed to a
-registry.
+registry, and an image with a name of this kind is never pulled from one, because the same name in a
+public registry can belong to somebody else. On Kubernetes it has to be on the nodes already.
 
 ## Deploy
 

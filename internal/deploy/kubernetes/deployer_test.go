@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -80,6 +81,11 @@ func TestDeployCreatesAndUpdates(t *testing.T) {
 	require.NoError(t, d.Deploy(ctx, service("shop:2"), Resources{}, "shop.example.com"))
 	dep, _ = clientset.AppsV1().Deployments("apps").Get(ctx, "shop", metav1.GetOptions{})
 	assert.Equal(t, "shop:2", dep.Spec.Template.Spec.Containers[0].Image)
+	assert.Empty(t, dep.Spec.Template.Spec.Containers[0].ImagePullPolicy)
+
+	require.NoError(t, d.Deploy(ctx, service("nexusops/shop:3"), Resources{}, "shop.example.com"))
+	dep, _ = clientset.AppsV1().Deployments("apps").Get(ctx, "shop", metav1.GetOptions{})
+	assert.Equal(t, corev1.PullNever, dep.Spec.Template.Spec.Containers[0].ImagePullPolicy, "built here, not in a registry")
 
 	require.NoError(t, d.Scale(ctx, "shop", 4))
 	dep, _ = clientset.AppsV1().Deployments("apps").Get(ctx, "shop", metav1.GetOptions{})

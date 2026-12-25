@@ -5,9 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/kasidit-wansudon/nexusops/internal/deploy/strategy"
+	"github.com/kasidit-wansudon/nexusops/internal/pkg/docker"
 	"github.com/kasidit-wansudon/nexusops/internal/pkg/k8s"
 )
 
@@ -40,6 +44,10 @@ type Resources struct {
 func (d *Deployer) Deploy(ctx context.Context, target *strategy.DeployTarget, limits Resources, host string) error {
 	port := int32(target.Port)
 	hc := target.HealthCheck
+	var pull corev1.PullPolicy
+	if strings.HasPrefix(target.Image, docker.LocalImages) {
+		pull = corev1.PullNever // see docker.EnsureImage
+	}
 	err := d.client.ApplyDeployment(ctx, d.namespace, &k8s.DeploymentConfig{
 		Name:          target.Name,
 		Image:         target.Image,
@@ -52,6 +60,7 @@ func (d *Deployer) Deploy(ctx context.Context, target *strategy.DeployTarget, li
 		HealthPeriod:  hc.Interval,
 		HealthTimeout: hc.Timeout,
 		HealthRetries: int32(hc.Retries),
+		PullPolicy:    pull,
 	})
 	if err != nil {
 		return err

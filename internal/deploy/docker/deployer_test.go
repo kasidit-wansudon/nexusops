@@ -60,6 +60,20 @@ func TestImageThatDoesNotExist(t *testing.T) {
 	assert.Zero(t, containers)
 }
 
+// Somebody else may own the name "nexusops" in a public registry. An image that a
+// pipeline has built here must never be looked up there.
+func TestImageOfAPipelineIsNeverPulled(t *testing.T) {
+	daemon := dockertest.New(t)
+	infra := NewDeployer(daemon.Client(), "").Infra(nil)
+	_, err := infra.Start(context.Background(), target("web", "nexusops/web:abc"), 0)
+	require.ErrorContains(t, err, "not on this Docker host")
+
+	daemon.AddImage("nexusops/web:abc")
+	_, err = infra.Start(context.Background(), target("web", "nexusops/web:abc"), 0)
+	require.NoError(t, err)
+	assert.Empty(t, daemon.Pulled)
+}
+
 func TestAddressInANetwork(t *testing.T) {
 	daemon := dockertest.New(t)
 	r, err := NewDeployer(daemon.Client(), "nexusops").Infra(nil).Start(context.Background(), target("web", "app:1"), 0)

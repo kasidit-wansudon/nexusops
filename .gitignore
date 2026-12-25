@@ -20,6 +20,7 @@ coverage.txt
 /vendor/
 node_modules/
 .next/
+*.tsbuildinfo
 
 # Environment
 .env
