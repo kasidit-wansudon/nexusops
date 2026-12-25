@@ -3,6 +3,7 @@ package env
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -139,8 +140,7 @@ func (m *Manager) Get(projectID, key, environment string) (string, error) {
 }
 
 // List returns all environment variables for a project and environment with
-// values masked for security. Only the first 4 characters of the decrypted
-// value are shown, followed by asterisks.
+// values masked for security.
 func (m *Manager) List(projectID, environment string) ([]*EnvVar, error) {
 	if projectID == "" {
 		return nil, ErrEmptyProjectID
@@ -157,7 +157,7 @@ func (m *Manager) List(projectID, environment string) ([]*EnvVar, error) {
 		return []*EnvVar{}, nil
 	}
 
-	var result []*EnvVar
+	result := []*EnvVar{}
 	for _, envVar := range projectVars {
 		if envVar.Environment != environment {
 			continue
@@ -173,23 +173,24 @@ func (m *Manager) List(projectID, environment string) ([]*EnvVar, error) {
 		}
 		result = append(result, masked)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Key < result[j].Key })
 
 	return result, nil
 }
 
-// maskValue decrypts the value and returns a masked version showing
-// only the first few characters.
+// maskValue decrypts the value and returns a masked version. Only a value of
+// more than 12 characters shows its first four; the length is never shown.
 func maskValue(encryptedValue string, key []byte) string {
 	decrypted, err := crypto.DecryptString(encryptedValue, key)
 	if err != nil {
 		return "********"
 	}
 
-	if len(decrypted) <= 4 {
-		return strings.Repeat("*", len(decrypted))
+	if len(decrypted) <= 12 {
+		return strings.Repeat("*", 8)
 	}
 
-	return decrypted[:4] + strings.Repeat("*", len(decrypted)-4)
+	return decrypted[:4] + strings.Repeat("*", 8)
 }
 
 // Delete removes an environment variable from the store.
@@ -284,6 +285,42 @@ func (m *Manager) Import(projectID, environment string, vars map[string]string) 
 	}
 
 	return nil
+}
+
+// Snapshot returns all variables for storage. Their values stay encrypted.
+func (m *Manager) Snapshot() map[string][]EnvVar {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string][]EnvVar, len(m.store))
+	for project, vars := range m.store {
+		for _, v := range vars {
+			out[project] = append(out[project], *v)
+		}
+		sort.Slice(out[project], func(i, j int) bool {
+			a, b := out[project][i], out[project][j]
+			return a.Environment+"\x00"+a.Key < b.Environment+"\x00"+b.Key
+		})
+	}
+	return out
+}
+
+// Restore loads variables written by Snapshot.
+func (m *Manager) Restore(snapshot map[string][]EnvVar) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for project, vars := range snapshot {
+		m.store[project] = make(map[string]*EnvVar, len(vars))
+		for _, v := range vars {
+			m.store[project][compositeKey(v.Key, v.Environment)] = &v
+		}
+	}
+}
+
+// DeleteProject removes all variables of a project.
+func (m *Manager) DeleteProject(projectID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.store, projectID)
 }
 
 // Count returns the number of environment variables stored for a project

@@ -15,16 +15,16 @@ import (
 )
 
 var (
-	ErrInvalidSignature   = errors.New("webhook: invalid signature")
-	ErrMissingSignature   = errors.New("webhook: missing signature header")
-	ErrInvalidToken       = errors.New("webhook: invalid token")
-	ErrMissingToken       = errors.New("webhook: missing token header")
-	ErrUnsupportedEvent   = errors.New("webhook: unsupported event type")
-	ErrEmptyBody          = errors.New("webhook: empty request body")
-	ErrInvalidJSON        = errors.New("webhook: invalid JSON payload")
-	ErrGitCommandFailed   = errors.New("webhook: git command failed")
-	ErrInvalidRepoPath    = errors.New("webhook: invalid repository path")
-	ErrInvalidCommitHash  = errors.New("webhook: invalid commit hash")
+	ErrInvalidSignature  = errors.New("webhook: invalid signature")
+	ErrMissingSignature  = errors.New("webhook: missing signature header")
+	ErrInvalidToken      = errors.New("webhook: invalid token")
+	ErrMissingToken      = errors.New("webhook: missing token header")
+	ErrUnsupportedEvent  = errors.New("webhook: unsupported event type")
+	ErrEmptyBody         = errors.New("webhook: empty request body")
+	ErrInvalidJSON       = errors.New("webhook: invalid JSON payload")
+	ErrGitCommandFailed  = errors.New("webhook: git command failed")
+	ErrInvalidRepoPath   = errors.New("webhook: invalid repository path")
+	ErrInvalidCommitHash = errors.New("webhook: invalid commit hash")
 )
 
 // WebhookEvent represents a parsed webhook event from a Git provider.
@@ -46,6 +46,9 @@ type PRInfo struct {
 	SourceBranch string `json:"source_branch"`
 	TargetBranch string `json:"target_branch"`
 	Action       string `json:"action"`
+	// Fork is true when the source branch belongs to another repository, whose
+	// code must not be run with the variables of this project.
+	Fork bool `json:"fork"`
 }
 
 // githubPushPayload represents the relevant fields from a GitHub push event.
@@ -55,9 +58,9 @@ type githubPushPayload struct {
 		FullName string `json:"full_name"`
 	} `json:"repository"`
 	HeadCommit struct {
-		ID        string `json:"id"`
-		Message   string `json:"message"`
-		Author    struct {
+		ID      string `json:"id"`
+		Message string `json:"message"`
+		Author  struct {
 			Name string `json:"name"`
 		} `json:"author"`
 		Timestamp string `json:"timestamp"`
@@ -66,16 +69,19 @@ type githubPushPayload struct {
 
 // githubPRPayload represents the relevant fields from a GitHub pull_request event.
 type githubPRPayload struct {
-	Action      string `json:"action"`
-	Repository  struct {
+	Action     string `json:"action"`
+	Repository struct {
 		FullName string `json:"full_name"`
 	} `json:"repository"`
 	PullRequest struct {
 		Number int    `json:"number"`
 		Title  string `json:"title"`
 		Head   struct {
-			Ref string `json:"ref"`
-			SHA string `json:"sha"`
+			Ref  string `json:"ref"`
+			SHA  string `json:"sha"`
+			Repo struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
 		} `json:"head"`
 		Base struct {
 			Ref string `json:"ref"`
@@ -89,14 +95,14 @@ type githubPRPayload struct {
 
 // gitlabPushPayload represents the relevant fields from a GitLab push event.
 type gitlabPushPayload struct {
-	Ref        string `json:"ref"`
-	Project    struct {
+	Ref     string `json:"ref"`
+	Project struct {
 		PathWithNamespace string `json:"path_with_namespace"`
 	} `json:"project"`
 	Commits []struct {
-		ID        string `json:"id"`
-		Message   string `json:"message"`
-		Author    struct {
+		ID      string `json:"id"`
+		Message string `json:"message"`
+		Author  struct {
 			Name string `json:"name"`
 		} `json:"author"`
 		Timestamp string `json:"timestamp"`
@@ -114,6 +120,8 @@ type gitlabMRPayload struct {
 		Title        string `json:"title"`
 		SourceBranch string `json:"source_branch"`
 		TargetBranch string `json:"target_branch"`
+		SourceID     int    `json:"source_project_id"`
+		TargetID     int    `json:"target_project_id"`
 		LastCommit   struct {
 			ID string `json:"id"`
 		} `json:"last_commit"`
@@ -149,6 +157,10 @@ func ParseGitHubWebhook(r *http.Request, secret string) (*WebhookEvent, error) {
 	}
 	signatureHex := strings.TrimPrefix(signatureHeader, "sha256=")
 
+	// Without a secret everybody could compute the signature.
+	if secret == "" {
+		return nil, ErrInvalidSignature
+	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
 	expectedMAC := hex.EncodeToString(mac.Sum(nil))
@@ -217,6 +229,7 @@ func parseGitHubPR(body []byte) (*WebhookEvent, error) {
 			SourceBranch: payload.PullRequest.Head.Ref,
 			TargetBranch: payload.PullRequest.Base.Ref,
 			Action:       payload.Action,
+			Fork:         payload.PullRequest.Head.Repo.FullName != payload.Repository.FullName,
 		},
 		Timestamp: ts,
 	}, nil
@@ -241,7 +254,7 @@ func ParseGitLabWebhook(r *http.Request, secret string) (*WebhookEvent, error) {
 		return nil, ErrMissingToken
 	}
 
-	if token != secret {
+	if secret == "" || !hmac.Equal([]byte(token), []byte(secret)) {
 		return nil, ErrInvalidToken
 	}
 
@@ -318,6 +331,7 @@ func parseGitLabMR(body []byte) (*WebhookEvent, error) {
 			SourceBranch: payload.ObjectAttributes.SourceBranch,
 			TargetBranch: payload.ObjectAttributes.TargetBranch,
 			Action:       payload.ObjectAttributes.Action,
+			Fork:         payload.ObjectAttributes.SourceID != payload.ObjectAttributes.TargetID,
 		},
 		Timestamp: ts,
 	}, nil
@@ -361,6 +375,11 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if errors.Is(err, ErrUnsupportedEvent) && r.Header.Get("X-GitHub-Event") == "ping" {
+		// GitHub sends this once when the webhook is created.
+		writeResult(w, "ping")
+		return
+	}
 	if err != nil {
 		if errors.Is(err, ErrInvalidSignature) || errors.Is(err, ErrInvalidToken) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -382,11 +401,14 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.callback(event)
 	}
 
-	w.WriteHeader(http.StatusOK)
+	writeResult(w, event.Type)
+}
+
+func writeResult(w http.ResponseWriter, event string) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
 		"status": "ok",
-		"event":  event.Type,
+		"event":  event,
 	})
 }
 

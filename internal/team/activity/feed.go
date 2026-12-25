@@ -10,23 +10,23 @@ import (
 
 // Event type constants for the activity feed.
 const (
-	EventProjectCreated     = "project.created"
-	EventProjectUpdated     = "project.updated"
-	EventProjectDeleted     = "project.deleted"
-	EventDeployStarted      = "deploy.started"
-	EventDeployCompleted    = "deploy.completed"
-	EventDeployFailed       = "deploy.failed"
-	EventPipelineTriggered  = "pipeline.triggered"
-	EventPipelineCompleted  = "pipeline.completed"
-	EventPipelineFailed     = "pipeline.failed"
-	EventMemberAdded        = "member.added"
-	EventMemberRemoved      = "member.removed"
-	EventMemberRoleChanged  = "member.role_changed"
-	EventEnvUpdated         = "env.updated"
-	EventEnvCreated         = "env.created"
-	EventRollbackTriggered  = "rollback.triggered"
-	EventRollbackCompleted  = "rollback.completed"
-	EventSettingsChanged    = "settings.changed"
+	EventProjectCreated    = "project.created"
+	EventProjectUpdated    = "project.updated"
+	EventProjectDeleted    = "project.deleted"
+	EventDeployStarted     = "deploy.started"
+	EventDeployCompleted   = "deploy.completed"
+	EventDeployFailed      = "deploy.failed"
+	EventPipelineTriggered = "pipeline.triggered"
+	EventPipelineCompleted = "pipeline.completed"
+	EventPipelineFailed    = "pipeline.failed"
+	EventMemberAdded       = "member.added"
+	EventMemberRemoved     = "member.removed"
+	EventMemberRoleChanged = "member.role_changed"
+	EventEnvUpdated        = "env.updated"
+	EventEnvCreated        = "env.created"
+	EventRollbackTriggered = "rollback.triggered"
+	EventRollbackCompleted = "rollback.completed"
+	EventSettingsChanged   = "settings.changed"
 )
 
 // Event represents a single activity or audit log entry.
@@ -75,7 +75,7 @@ func NewFeed(maxSize int) *Feed {
 		maxSize = 10000
 	}
 	return &Feed{
-		events:      make([]*Event, 0, maxSize),
+		events:      []*Event{},
 		maxSize:     maxSize,
 		subscribers: make(map[string][]*subscriber),
 	}
@@ -247,6 +247,16 @@ func (f *Feed) Filter(params FilterParams) []*Event {
 	}
 
 	return results
+}
+
+// Restore puts stored events, newest first as Recent returns them, back into an
+// empty feed.
+func (f *Feed) Restore(newestFirst []*Event) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(newestFirst) - 1; i >= 0; i-- {
+		f.events = append(f.events, newestFirst[i])
+	}
 }
 
 // Count returns the total number of events currently stored in the feed.

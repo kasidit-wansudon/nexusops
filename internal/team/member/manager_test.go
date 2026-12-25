@@ -366,58 +366,42 @@ func TestUpdateRole(t *testing.T) {
 	}
 }
 
-func TestGetMemberPermissions(t *testing.T) {
+func TestRoleOf(t *testing.T) {
 	m := NewManager()
 	team, _ := m.CreateTeam("backend", "Backend", "owner-1")
 	m.AddMember(team.ID, "user-2", "viewer", "owner-1")
 
-	// Owner should have team.manage permission.
-	ownerPerms := m.GetMemberPermissions(team.ID, "owner-1")
-	if ownerPerms == nil {
-		t.Fatal("expected permissions for owner but got nil")
-	}
-	found := false
-	for _, p := range ownerPerms {
-		if p == "team.manage" {
-			found = true
-			break
+	for _, c := range []struct{ team, user, want string }{
+		{team.ID, "owner-1", "owner"},
+		{team.ID, "user-2", "viewer"},
+		{team.ID, "stranger", ""},
+		{"no-such-team", "owner-1", ""},
+	} {
+		if got := m.RoleOf(c.team, c.user); got != c.want {
+			t.Errorf("RoleOf(%s, %s) = %q, want %q", c.team, c.user, got, c.want)
 		}
 	}
-	if !found {
-		t.Error("owner should have 'team.manage' permission")
+
+	m.RemoveUser("user-2")
+	if got := m.RoleOf(team.ID, "user-2"); got != "" {
+		t.Errorf("a removed user still has the role %q", got)
+	}
+}
+
+func TestSnapshotAndRestore(t *testing.T) {
+	m := NewManager()
+	team, _ := m.CreateTeam("backend", "Backend", "owner-1")
+	m.AddMember(team.ID, "user-2", "viewer", "owner-1")
+
+	restored := NewManager()
+	restored.Restore(m.Snapshot())
+	if got := restored.RoleOf(team.ID, "user-2"); got != "viewer" {
+		t.Errorf("role after restore = %q", got)
 	}
 
-	// Viewer should have project.read but not project.write.
-	viewerPerms := m.GetMemberPermissions(team.ID, "user-2")
-	if viewerPerms == nil {
-		t.Fatal("expected permissions for viewer but got nil")
-	}
-	hasRead := false
-	hasWrite := false
-	for _, p := range viewerPerms {
-		if p == "project.read" {
-			hasRead = true
-		}
-		if p == "project.write" {
-			hasWrite = true
-		}
-	}
-	if !hasRead {
-		t.Error("viewer should have 'project.read' permission")
-	}
-	if hasWrite {
-		t.Error("viewer should not have 'project.write' permission")
-	}
-
-	// Non-member should get nil.
-	nonePerms := m.GetMemberPermissions(team.ID, "non-existent-user")
-	if nonePerms != nil {
-		t.Errorf("expected nil permissions for non-member, got %v", nonePerms)
-	}
-
-	// Nonexistent team should get nil.
-	noTeamPerms := m.GetMemberPermissions("no-such-team", "owner-1")
-	if noTeamPerms != nil {
-		t.Errorf("expected nil permissions for nonexistent team, got %v", noTeamPerms)
+	// What callers get are copies.
+	restored.Snapshot()[0].Members[0].Role = "viewer"
+	if got := restored.RoleOf(team.ID, "owner-1"); got != "owner" {
+		t.Errorf("a change to a copy reached the manager: %q", got)
 	}
 }

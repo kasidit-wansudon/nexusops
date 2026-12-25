@@ -419,3 +419,22 @@ func TestServeHTTP_CallbackReceivesCorrectEvent(t *testing.T) {
 		t.Errorf("event.Branch = %q, want %q", receivedEvent.Branch, "develop")
 	}
 }
+
+func TestWebhookWithoutSecretIsRefused(t *testing.T) {
+	body := `{"ref":"refs/heads/main"}`
+	mac := hmac.New(sha256.New, nil) // what anybody could compute
+	mac.Write([]byte(body))
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("X-GitHub-Event", "push")
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	if _, err := ParseGitHubWebhook(req, ""); !errors.Is(err, ErrInvalidSignature) {
+		t.Errorf("GitHub: got %v", err)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("X-Gitlab-Event", "Push Hook")
+	req.Header.Set("X-Gitlab-Token", " ")
+	if _, err := ParseGitLabWebhook(req, ""); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("GitLab: got %v", err)
+	}
+}

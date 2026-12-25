@@ -2,10 +2,7 @@ package role
 
 import (
 	"fmt"
-	"net/http"
 	"sync"
-
-	"github.com/gin-gonic/gin"
 )
 
 // Permission represents a granular access control permission.
@@ -13,17 +10,17 @@ type Permission string
 
 // Permission constants for the NexusOps platform.
 const (
-	ProjectRead        Permission = "project.read"
-	ProjectWrite       Permission = "project.write"
-	ProjectDelete      Permission = "project.delete"
-	PipelineRun        Permission = "pipeline.run"
-	PipelineConfigure  Permission = "pipeline.configure"
-	DeployCreate       Permission = "deploy.create"
-	DeployRollback     Permission = "deploy.rollback"
-	EnvRead            Permission = "env.read"
-	EnvWrite           Permission = "env.write"
-	TeamManage         Permission = "team.manage"
-	SettingsManage     Permission = "settings.manage"
+	ProjectRead       Permission = "project.read"
+	ProjectWrite      Permission = "project.write"
+	ProjectDelete     Permission = "project.delete"
+	PipelineRun       Permission = "pipeline.run"
+	PipelineConfigure Permission = "pipeline.configure"
+	DeployCreate      Permission = "deploy.create"
+	DeployRollback    Permission = "deploy.rollback"
+	EnvRead           Permission = "env.read"
+	EnvWrite          Permission = "env.write"
+	TeamManage        Permission = "team.manage"
+	SettingsManage    Permission = "settings.manage"
 )
 
 // AllPermissions is the complete set of permissions available.
@@ -265,43 +262,4 @@ func (rb *RBAC) ListRoles() []*Role {
 		roles = append(roles, r)
 	}
 	return roles
-}
-
-// RequirePermission returns a Gin middleware handler that checks whether the
-// authenticated user has the specified permission for the project identified in
-// the request. It expects "user_id" and "project_id" to be present in the Gin
-// context (set by an upstream auth middleware).
-func RequirePermission(rbac *RBAC, perm Permission) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		userID := c.GetString("user_id")
-		if userID == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"error": "authentication required",
-			})
-			return
-		}
-
-		projectID := c.Param("project_id")
-		if projectID == "" {
-			projectID = c.GetString("project_id")
-		}
-		if projectID == "" {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-				"error": "project_id is required",
-			})
-			return
-		}
-
-		if !rbac.HasPermission(userID, projectID, perm) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-				"error":      "insufficient permissions",
-				"required":   string(perm),
-				"user_id":    userID,
-				"project_id": projectID,
-			})
-			return
-		}
-
-		c.Next()
-	}
 }

@@ -2,6 +2,7 @@ package member
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -14,34 +15,6 @@ var ValidRoles = map[string]bool{
 	"admin":     true,
 	"developer": true,
 	"viewer":    true,
-}
-
-// rolePermissions maps each role to a set of permission strings.
-var rolePermissions = map[string][]string{
-	"owner": {
-		"project.read", "project.write", "project.delete",
-		"pipeline.run", "pipeline.configure",
-		"deploy.create", "deploy.rollback",
-		"env.read", "env.write",
-		"team.manage", "settings.manage",
-	},
-	"admin": {
-		"project.read", "project.write", "project.delete",
-		"pipeline.run", "pipeline.configure",
-		"deploy.create", "deploy.rollback",
-		"env.read", "env.write",
-		"settings.manage",
-	},
-	"developer": {
-		"project.read", "project.write",
-		"pipeline.run",
-		"deploy.create",
-		"env.read",
-	},
-	"viewer": {
-		"project.read",
-		"env.read",
-	},
 }
 
 // Member represents a team member with their role and profile information.
@@ -125,7 +98,7 @@ func (m *Manager) CreateTeam(name, description, ownerID string) (*Team, error) {
 	m.teams[team.ID] = team
 	m.members[ownerMember.ID] = ownerMember
 
-	return team, nil
+	return team.clone(), nil
 }
 
 // GetTeam retrieves a team by its ID.
@@ -137,7 +110,7 @@ func (m *Manager) GetTeam(teamID string) (*Team, error) {
 	if !exists {
 		return nil, fmt.Errorf("team %q not found", teamID)
 	}
-	return team, nil
+	return team.clone(), nil
 }
 
 // AddMember adds a new member to a team after validating the role and checking
@@ -180,7 +153,8 @@ func (m *Manager) AddMember(teamID, userID, role, invitedBy string) (*Member, er
 	team.Members = append(team.Members, member)
 	m.members[member.ID] = member
 
-	return member, nil
+	cp := *member
+	return &cp, nil
 }
 
 // RemoveMember removes a member from a team. It prevents removing the last
@@ -280,9 +254,7 @@ func (m *Manager) ListMembers(teamID string) ([]*Member, error) {
 		return nil, fmt.Errorf("team %q not found", teamID)
 	}
 
-	result := make([]*Member, len(team.Members))
-	copy(result, team.Members)
-	return result, nil
+	return team.clone().Members, nil
 }
 
 // ListTeams returns all teams that a given user belongs to.
@@ -294,35 +266,78 @@ func (m *Manager) ListTeams(userID string) ([]*Team, error) {
 	for _, team := range m.teams {
 		for _, mem := range team.Members {
 			if mem.UserID == userID {
-				teams = append(teams, team)
+				teams = append(teams, team.clone())
 				break
 			}
 		}
 	}
+	sort.Slice(teams, func(i, j int) bool { return teams[i].Name < teams[j].Name })
 	return teams, nil
 }
 
-// GetMemberPermissions returns the list of permissions derived from the
-// member's role in the specified team. Returns nil if the user is not a member.
-func (m *Manager) GetMemberPermissions(teamID, userID string) []string {
+// RoleOf returns the role of a user in a team, or "" for somebody else.
+func (m *Manager) RoleOf(teamID, userID string) string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	team, exists := m.teams[teamID]
-	if !exists {
-		return nil
-	}
-
-	for _, mem := range team.Members {
-		if mem.UserID == userID {
-			perms, ok := rolePermissions[mem.Role]
-			if !ok {
-				return nil
+	if team, exists := m.teams[teamID]; exists {
+		for _, mem := range team.Members {
+			if mem.UserID == userID {
+				return mem.Role
 			}
-			result := make([]string, len(perms))
-			copy(result, perms)
-			return result
 		}
 	}
-	return nil
+	return ""
+}
+
+// RemoveUser takes a user out of all teams. A team that loses its last owner
+// stays; owners of the platform can still manage it.
+func (m *Manager) RemoveUser(userID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, team := range m.teams {
+		kept := team.Members[:0]
+		for _, mem := range team.Members {
+			if mem.UserID == userID {
+				delete(m.members, mem.ID)
+				continue
+			}
+			kept = append(kept, mem)
+		}
+		team.Members = kept
+	}
+}
+
+// Snapshot returns copies of all teams, ordered by name.
+func (m *Manager) Snapshot() []*Team {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	teams := make([]*Team, 0, len(m.teams))
+	for _, team := range m.teams {
+		teams = append(teams, team.clone())
+	}
+	sort.Slice(teams, func(i, j int) bool { return teams[i].Name < teams[j].Name })
+	return teams
+}
+
+// Restore loads teams written by Snapshot.
+func (m *Manager) Restore(teams []*Team) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, team := range teams {
+		m.teams[team.ID] = team.clone()
+		for _, mem := range m.teams[team.ID].Members {
+			m.members[mem.ID] = mem
+		}
+	}
+}
+
+func (t *Team) clone() *Team {
+	cp := *t
+	cp.Members = make([]*Member, len(t.Members))
+	for i, mem := range t.Members {
+		c := *mem
+		cp.Members[i] = &c
+	}
+	return &cp
 }

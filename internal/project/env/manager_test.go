@@ -85,13 +85,33 @@ func TestSetAndList(t *testing.T) {
 		originalValue := vars[ev.Key]
 		assert.NotEqual(t, originalValue, ev.Value, "listed value for %s should be masked", ev.Key)
 
-		// Masked values for strings > 4 chars should start with first 4 chars of plaintext.
-		if len(originalValue) > 4 {
-			assert.Equal(t, originalValue[:4], ev.Value[:4],
-				"masked value should start with first 4 chars of plaintext for key %s", ev.Key)
-			assert.Contains(t, ev.Value, "****", "masked value should contain asterisks")
+		// Only a long value shows its beginning, and never its length.
+		want := "********"
+		if len(originalValue) > 12 {
+			want = originalValue[:4] + want
 		}
+		assert.Equal(t, want, ev.Value, "masked value for key %s", ev.Key)
 	}
+}
+
+func TestSnapshotAndRestore(t *testing.T) {
+	key := testKey(t)
+	mgr, err := NewManager(key)
+	require.NoError(t, err)
+	require.NoError(t, mgr.Set("shop", "TOKEN", "a-secret-token", "production"))
+
+	snapshot := mgr.Snapshot()
+	assert.NotContains(t, snapshot["shop"][0].Value, "secret", "values are stored encrypted")
+
+	restored, err := NewManager(key)
+	require.NoError(t, err)
+	restored.Restore(snapshot)
+	value, err := restored.Get("shop", "TOKEN", "production")
+	require.NoError(t, err)
+	assert.Equal(t, "a-secret-token", value)
+
+	restored.DeleteProject("shop")
+	assert.Zero(t, restored.Count("shop", "production"))
 }
 
 func TestDeleteVariable(t *testing.T) {

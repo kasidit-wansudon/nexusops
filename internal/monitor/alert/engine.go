@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/smtp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -312,9 +313,9 @@ func (e *Engine) Evaluate(metricName string, value float64) {
 			if now.Sub(pv.firstSeen) >= rule.Duration {
 				if _, alreadyFiring := e.activeAlerts[rule.ID]; !alreadyFiring {
 					alert := &Alert{
-						ID:     uuid.New().String(),
-						RuleID: rule.ID,
-						Status: AlertFiring,
+						ID:       uuid.New().String(),
+						RuleID:   rule.ID,
+						Status:   AlertFiring,
 						StartsAt: pv.firstSeen,
 						Labels: mergeLabels(rule.Labels, map[string]string{
 							"metric":   metricName,
@@ -404,8 +405,10 @@ func (e *Engine) ActiveAlerts() []*Alert {
 	defer e.mu.RUnlock()
 	alerts := make([]*Alert, 0, len(e.activeAlerts))
 	for _, a := range e.activeAlerts {
-		alerts = append(alerts, a)
+		cp := *a // the engine goes on changing its own copy
+		alerts = append(alerts, &cp)
 	}
+	sort.Slice(alerts, func(i, j int) bool { return alerts[i].StartsAt.After(alerts[j].StartsAt) })
 	return alerts
 }
 

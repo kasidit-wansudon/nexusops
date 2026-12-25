@@ -1,26 +1,17 @@
-// Package session provides session management with an in-memory store
-// and Gin middleware for the NexusOps platform.
+// Package session provides session management with an in-memory store.
 package session
 
 import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"net/http"
-	"strings"
 	"sync"
 	"time"
-
-	"github.com/gin-gonic/gin"
 )
 
 const (
 	// tokenByteLength is the number of random bytes used to generate a session token.
 	tokenByteLength = 32
-	// contextKeyUserID is the Gin context key where the authenticated user ID is stored.
-	contextKeyUserID = "userID"
-	// contextKeySession is the Gin context key where the full session is stored.
-	contextKeySession = "session"
 )
 
 // Session represents an authenticated user session.
@@ -151,6 +142,17 @@ func (ms *MemoryStore) Delete(token string) error {
 	return nil
 }
 
+// DeleteUser ends all sessions of a user.
+func (ms *MemoryStore) DeleteUser(userID string) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for token, session := range ms.sessions {
+		if session.UserID == userID {
+			delete(ms.sessions, token)
+		}
+	}
+}
+
 // Cleanup removes all expired sessions and returns the number removed.
 func (ms *MemoryStore) Cleanup() int {
 	now := time.Now().UTC()
@@ -206,81 +208,4 @@ func (ms *MemoryStore) StartCleanupTicker(interval time.Duration) func() {
 	return func() {
 		close(done)
 	}
-}
-
-// AuthMiddleware returns a Gin middleware that validates session tokens
-// from the Authorization header. It expects a "Bearer <token>" format.
-// On success it sets "userID" and "session" in the Gin context. On
-// failure it aborts with 401 Unauthorized.
-func AuthMiddleware(store Store) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authHeader := c.GetHeader("Authorization")
-		if authHeader == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"error":   "unauthorized",
-				"message": "missing Authorization header",
-			})
-			return
-		}
-
-		parts := strings.SplitN(authHeader, " ", 2)
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"error":   "unauthorized",
-				"message": "invalid Authorization header format, expected 'Bearer <token>'",
-			})
-			return
-		}
-
-		token := strings.TrimSpace(parts[1])
-		if token == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"error":   "unauthorized",
-				"message": "empty bearer token",
-			})
-			return
-		}
-
-		sess, err := store.Get(token)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"error":   "unauthorized",
-				"message": fmt.Sprintf("invalid session: %v", err),
-			})
-			return
-		}
-
-		c.Set(contextKeyUserID, sess.UserID)
-		c.Set(contextKeySession, sess)
-		c.Next()
-	}
-}
-
-// UserIDFromContext extracts the authenticated user ID from a Gin context.
-// Returns an empty string if the middleware has not run or the user is
-// not authenticated.
-func UserIDFromContext(c *gin.Context) string {
-	val, exists := c.Get(contextKeyUserID)
-	if !exists {
-		return ""
-	}
-	uid, ok := val.(string)
-	if !ok {
-		return ""
-	}
-	return uid
-}
-
-// SessionFromContext extracts the full Session from a Gin context.
-// Returns nil if the middleware has not run.
-func SessionFromContext(c *gin.Context) *Session {
-	val, exists := c.Get(contextKeySession)
-	if !exists {
-		return nil
-	}
-	sess, ok := val.(*Session)
-	if !ok {
-		return nil
-	}
-	return sess
 }

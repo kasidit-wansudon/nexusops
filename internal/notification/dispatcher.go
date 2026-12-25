@@ -24,6 +24,9 @@ const (
 	StatusFailed  = "failed"
 )
 
+// maxHistory limits the notifications that are remembered.
+const maxHistory = 500
+
 // Notification represents a message that can be dispatched across multiple channels.
 type Notification struct {
 	ID        string            `json:"id"`
@@ -467,6 +470,9 @@ func (d *Dispatcher) recordHistory(n *Notification) {
 	d.historyMu.Lock()
 	defer d.historyMu.Unlock()
 	d.history = append(d.history, n)
+	if len(d.history) > maxHistory {
+		d.history = d.history[len(d.history)-maxHistory:]
+	}
 }
 
 // --- Builder helpers ---
@@ -478,10 +484,10 @@ func BuildDeployNotification(project, env, status, version string) *Notification
 		project, version, env, status)
 
 	return &Notification{
-		ID:   uuid.New().String(),
-		Type: "deploy." + status,
-		Title:   title,
-		Message: message,
+		ID:       uuid.New().String(),
+		Type:     "deploy." + status,
+		Title:    title,
+		Message:  message,
 		Channels: []string{"slack", "discord"},
 		Metadata: map[string]string{
 			"project":     project,
@@ -501,10 +507,10 @@ func BuildPipelineNotification(project, pipeline, status string) *Notification {
 		pipeline, project, status)
 
 	return &Notification{
-		ID:   uuid.New().String(),
-		Type: "pipeline." + status,
-		Title:   title,
-		Message: message,
+		ID:       uuid.New().String(),
+		Type:     "pipeline." + status,
+		Title:    title,
+		Message:  message,
 		Channels: []string{"slack"},
 		Metadata: map[string]string{
 			"project":  project,

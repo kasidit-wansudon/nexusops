@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -80,7 +81,12 @@ func (m *Manager) Generate(name, projectID, userID string, perms []string) (*API
 		return nil, fmt.Errorf("apikey: failed to generate random key: %w", err)
 	}
 
-	plaintext := keyPrefix + hex.EncodeToString(rawBytes)
+	return m.Add(keyPrefix+hex.EncodeToString(rawBytes), name, projectID, userID, perms)
+}
+
+// Add registers a key whose plaintext was chosen by the caller. Adding a key
+// that exists already returns it unchanged.
+func (m *Manager) Add(plaintext, name, projectID, userID string, perms []string) (*APIKey, error) {
 	hash := m.hashKey(plaintext)
 
 	now := time.Now().UTC()
@@ -98,13 +104,16 @@ func (m *Manager) Generate(name, projectID, userID string, perms []string) (*API
 	}
 
 	m.mu.Lock()
-	m.keys[key.ID] = key
+	defer m.mu.Unlock()
+	if id, exists := m.hashIndex[hash]; exists {
+		result := *m.keys[id]
+		return &result, nil
+	}
+	stored := *key
+	stored.Key = "" // the plaintext is never kept
+	m.keys[key.ID] = &stored
 	m.hashIndex[hash] = key.ID
-	m.mu.Unlock()
-
-	// Return a copy with the plaintext key so the caller can show it once.
-	result := *key
-	return &result, nil
+	return key, nil
 }
 
 // Validate looks up an API key by its plaintext value. It verifies the
@@ -162,6 +171,50 @@ func (m *Manager) Revoke(keyID string) error {
 	return nil
 }
 
+// Get returns a key by its ID, without the plaintext.
+func (m *Manager) Get(keyID string) (*APIKey, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	key, ok := m.keys[keyID]
+	if !ok {
+		return nil, false
+	}
+	result := *key
+	return &result, true
+}
+
+// StoredKey is the form in which a key is written to disk: only its hash.
+type StoredKey struct {
+	APIKey
+	Hash string `json:"hash"`
+}
+
+// Snapshot returns all keys that are not revoked, for storage.
+func (m *Manager) Snapshot() []StoredKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	keys := make([]StoredKey, 0, len(m.keys))
+	for _, key := range m.keys {
+		if !key.Revoked {
+			keys = append(keys, StoredKey{APIKey: *key, Hash: key.KeyHash})
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].CreatedAt.Before(keys[j].CreatedAt) })
+	return keys
+}
+
+// Restore loads keys written by Snapshot.
+func (m *Manager) Restore(keys []StoredKey) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range keys {
+		key := k.APIKey
+		key.KeyHash = k.Hash
+		m.keys[key.ID] = &key
+		m.hashIndex[k.Hash] = key.ID
+	}
+}
+
 // List returns all non-revoked API keys belonging to the given user.
 // Plaintext keys are never included in the results.
 func (m *Manager) List(userID string) []*APIKey {
@@ -176,6 +229,7 @@ func (m *Manager) List(userID string) []*APIKey {
 			result = append(result, &copy)
 		}
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].CreatedAt.Before(result[j].CreatedAt) })
 	return result
 }
 
