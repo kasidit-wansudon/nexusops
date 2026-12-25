@@ -417,7 +417,7 @@ function Variables({ path, environments }: { path: string; environments: string[
     <Section
       title="Variables"
       action={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <EnvironmentPicker value={environment} onChange={setEnvironment} options={options} />
           <FormButton
             variant="outline"
