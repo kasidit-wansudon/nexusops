@@ -1,8 +1,17 @@
 package tls
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -301,5 +310,115 @@ func TestWildcardIsLoadedFromDisk(t *testing.T) {
 	}
 	if cert.Leaf.Subject.CommonName != "*.example.com" {
 		t.Errorf("got the certificate of %s", cert.Leaf.Subject.CommonName)
+	}
+}
+
+// pair makes a certificate as somebody else would: it does not look like one of
+// this program.
+func pair(t *testing.T, name string, validFor time.Duration) (cert, key []byte) {
+	t.Helper()
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-48 * time.Hour), NotAfter: time.Now().Add(validFor), DNSNames: []string{name},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &private.PublicKey, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+}
+
+func put(t *testing.T, dir, name string, files map[string][]byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for file, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name, file), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func served(t *testing.T, m *Manager, name string) []byte {
+	t.Helper()
+	cert, err := m.GetCertificate(&tls.ClientHelloInfo{ServerName: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+}
+
+func TestFilesOfTheOwnerAreNeverChanged(t *testing.T) {
+	const name = "shop.example.com"
+	certA, keyA := pair(t, name, time.Hour)
+	_, keyB := pair(t, name, time.Hour)
+	old, oldKey := pair(t, name, -time.Hour)
+	for title, files := range map[string]map[string][]byte{
+		"key is not there yet": {"cert.pem": certA},
+		"do not fit together":  {"cert.pem": certA, "key.pem": keyB},
+		"expired":              {"cert.pem": old, "key.pem": oldKey},
+	} {
+		dir := t.TempDir()
+		put(t, dir, name, files)
+		m := NewManager(dir, "")
+		first := served(t, m, name)
+		if !bytes.Equal(first, served(t, m, name)) {
+			t.Errorf("%s: every visitor gets another certificate", title)
+		}
+		entries, _ := os.ReadDir(filepath.Join(dir, name))
+		if len(entries) != len(files) {
+			t.Errorf("%s: files were added", title)
+		}
+		for file, want := range files {
+			if got, _ := os.ReadFile(filepath.Join(dir, name, file)); !bytes.Equal(got, want) {
+				t.Errorf("%s: %s was overwritten", title, file)
+			}
+		}
+		put(t, dir, name, map[string][]byte{"cert.pem": certA, "key.pem": keyA})
+		if !bytes.Equal(served(t, m, name), certA) {
+			t.Errorf("%s: the complete pair is not served", title)
+		}
+	}
+}
+
+func TestRenewedCertificateIsServedWithoutARestart(t *testing.T) {
+	for _, name := range []string{"shop.example.com", "_wildcard.example.com"} {
+		dir := t.TempDir()
+		m := NewManager(dir, "")
+		served(t, m, "shop.example.com") // a visitor came before there was a certificate
+
+		before, beforeKey := pair(t, "shop.example.com", time.Hour)
+		put(t, dir, name, map[string][]byte{"cert.pem": before, "key.pem": beforeKey})
+		if !bytes.Equal(served(t, m, "shop.example.com"), before) {
+			t.Fatalf("%s: the self-signed certificate stays", name)
+		}
+		after, afterKey := pair(t, "shop.example.com", 2*time.Hour)
+		put(t, dir, name, map[string][]byte{"cert.pem": after})
+		if !bytes.Equal(served(t, m, "shop.example.com"), before) {
+			t.Errorf("%s: half a renewal must not end the old certificate", name)
+		}
+		put(t, dir, name, map[string][]byte{"key.pem": afterKey})
+		if !bytes.Equal(served(t, m, "shop.example.com"), after) {
+			t.Errorf("%s: the renewed certificate is not served", name)
+		}
+	}
+}
+
+func TestSelfSignedSurvivesARestart(t *testing.T) {
+	const name = "shop.example.com"
+	dir := t.TempDir()
+	first := served(t, NewManager(dir, ""), name)
+	if !bytes.Equal(served(t, NewManager(dir, ""), name), first) {
+		t.Error("a restart makes a new certificate")
 	}
 }

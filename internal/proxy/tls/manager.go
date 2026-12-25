@@ -8,10 +8,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +37,11 @@ type Manager struct {
 	email   string
 	domains map[string]*Certificate
 	certs   map[string]*tls.Certificate
+	stamps  map[string]string           // state of the files from which certs was filled
+	logged  map[string]string           // state of the files whose problem is in the log already
+	stand   map[string]*tls.Certificate // self-signed, for files that cannot be used; never written to disk
 	mu      sync.RWMutex
+	making  sync.Mutex // held while a certificate is made
 
 	// Allow decides for which names certificates are looked up or made; nil means
 	// all names. Set it on a server that is reachable from outside.
@@ -49,12 +56,16 @@ func NewManager(certDir, email string) *Manager {
 		email:   email,
 		domains: make(map[string]*Certificate),
 		certs:   make(map[string]*tls.Certificate),
+		stamps:  make(map[string]string),
+		logged:  make(map[string]string),
+		stand:   make(map[string]*tls.Certificate),
 	}
 }
 
-// GetCertificate is the callback used by tls.Config to dynamically select a
-// certificate during the TLS handshake. It checks the in-memory cache first,
-// attempts to load from disk, and falls back to generating a self-signed cert.
+// GetCertificate is the callback used by tls.Config to select a certificate during
+// the TLS handshake: the one in the directory for this name, else the one for the
+// wildcard above it, else a self-signed one. Files that have changed are read
+// again. Files that somebody else has put there are never written to.
 func (m *Manager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if hello == nil || hello.ServerName == "" {
 		return nil, fmt.Errorf("no server name provided in TLS handshake")
@@ -68,78 +79,142 @@ func (m *Manager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, 
 		return nil, fmt.Errorf("invalid server name %q", domain)
 	}
 
-	// Check in-memory cache
-	m.mu.RLock()
-	if cert, exists := m.certs[domain]; exists {
-		m.mu.RUnlock()
+	if cert := m.find(domain); cert != nil {
 		return cert, nil
 	}
-	m.mu.RUnlock()
 
-	// Try loading from disk
-	cert, err := m.loadFromDisk(domain)
-	if err == nil {
+	// Many visitors may arrive at once: only the first makes a certificate.
+	m.making.Lock()
+	defer m.making.Unlock()
+	if cert := m.find(domain); cert != nil {
+		return cert, nil
+	}
+	if stamp, _ := m.stamp(domain); stamp != "" && !m.ours(domain) {
+		m.mu.RLock()
+		cert := m.stand[domain]
+		m.mu.RUnlock()
+		if cert != nil && !expired(cert) {
+			return cert, nil
+		}
+		cert, _, _, err := newSelfSigned(domain)
+		if err != nil {
+			return nil, err
+		}
 		m.mu.Lock()
-		m.certs[domain] = cert
+		m.stand[domain] = cert
 		m.mu.Unlock()
 		return cert, nil
 	}
-
-	// Try wildcard match (e.g., *.example.com)
-	parts := strings.SplitN(domain, ".", 2)
-	if len(parts) == 2 {
-		wildcardDomain := "*." + parts[1]
-		m.mu.RLock()
-		if cert, exists := m.certs[wildcardDomain]; exists {
-			m.mu.RUnlock()
-			return cert, nil
-		}
-		m.mu.RUnlock()
-
-		cert, err := m.loadFromDisk(wildcardDomain)
-		if err == nil {
-			m.mu.Lock()
-			m.certs[wildcardDomain] = cert
-			m.mu.Unlock()
-			return cert, nil
-		}
-	}
-
-	// Generate self-signed certificate for development
-	selfSigned, err := m.GenerateSelfSigned(domain)
+	cert, err := m.GenerateSelfSigned(domain)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate self-signed certificate for %s: %w", domain, err)
 	}
+	return cert, nil
+}
 
+// find looks for a certificate that is there already. A real one for the wildcard
+// is better than one that this program has made for the name itself.
+func (m *Manager) find(domain string) *tls.Certificate {
+	own := m.certificate(domain)
+	if own != nil && !selfMade(own) {
+		return own
+	}
+	if _, parent, ok := strings.Cut(domain, "."); ok {
+		if cert := m.certificate("*." + parent); cert != nil {
+			return cert
+		}
+	}
+	return own
+}
+
+// certificate returns the certificate for exactly this name, or nil. When its
+// files cannot be used, for example because only one of them has been renewed so
+// far, the one that was read before stays.
+func (m *Manager) certificate(domain string) *tls.Certificate {
+	stamp, _ := m.stamp(domain)
+	m.mu.RLock()
+	cert, seen := m.certs[domain], m.stamps[domain]
+	m.mu.RUnlock()
+	if cert != nil && (seen == stamp || stamp == "") && !(selfMade(cert) && expired(cert)) {
+		return cert
+	}
+	if stamp == "" {
+		return nil
+	}
+	loaded, err := m.loadFromDisk(domain)
+	if err == nil && selfMade(loaded) && expired(loaded) {
+		return nil // to be replaced
+	}
 	m.mu.Lock()
-	m.certs[domain] = selfSigned
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if err != nil {
+		if m.logged[domain] != stamp {
+			m.logged[domain] = stamp
+			log.Printf("proxy: %v", err)
+		}
+		return cert
+	}
+	if expired(loaded) {
+		log.Printf("proxy: the certificate for %s has expired on %s", domain, loaded.Leaf.NotAfter.Format(time.DateOnly))
+	}
+	m.certs[domain], m.stamps[domain] = loaded, stamp
+	return loaded
+}
 
-	return selfSigned, nil
+func (m *Manager) paths(domain string) (cert, key string) {
+	dir := filepath.Join(m.certDir, sanitizeDomainForPath(domain))
+	return filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+}
+
+// stamp describes the two files of a name, so that a change can be seen. It is
+// empty when there is neither.
+func (m *Manager) stamp(domain string) (stamp string, complete bool) {
+	if m.certDir == "" {
+		return "", false
+	}
+	certPath, keyPath := m.paths(domain)
+	complete = true
+	for _, path := range []string{certPath, keyPath} {
+		info, err := os.Stat(path)
+		if err != nil {
+			complete = false
+			continue
+		}
+		stamp += fmt.Sprintf("%s %d %d ", filepath.Base(path), info.ModTime().UnixNano(), info.Size())
+	}
+	return stamp, complete
+}
+
+func expired(cert *tls.Certificate) bool {
+	return cert.Leaf != nil && time.Now().After(cert.Leaf.NotAfter)
+}
+
+const organization = "NexusOps Development"
+
+// selfMade reports whether a certificate comes from GenerateSelfSigned.
+func selfMade(cert *tls.Certificate) bool {
+	return cert.Leaf != nil && slices.Equal(cert.Leaf.Subject.Organization, []string{organization}) &&
+		cert.Leaf.Issuer.String() == cert.Leaf.Subject.String()
+}
+
+// ours reports whether the files of a name were written by this program.
+func (m *Manager) ours(domain string) bool {
+	cert, err := m.loadFromDisk(domain)
+	return err == nil && selfMade(cert)
 }
 
 // loadFromDisk attempts to load a certificate and key pair from the cert directory.
 func (m *Manager) loadFromDisk(domain string) (*tls.Certificate, error) {
-	safeName := sanitizeDomainForPath(domain)
-	certPath := filepath.Join(m.certDir, safeName, "cert.pem")
-	keyPath := filepath.Join(m.certDir, safeName, "key.pem")
-
+	certPath, keyPath := m.paths(domain)
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load certificate for %s: %w", domain, err)
 	}
-
-	// Parse the leaf certificate to check expiration
-	if len(cert.Certificate) > 0 {
-		leaf, err := x509.ParseCertificate(cert.Certificate[0])
-		if err == nil {
-			cert.Leaf = leaf
-			if time.Now().After(leaf.NotAfter) {
-				return nil, fmt.Errorf("certificate for %s has expired at %v", domain, leaf.NotAfter)
-			}
+	if cert.Leaf == nil {
+		if cert.Leaf, err = x509.ParseCertificate(cert.Certificate[0]); err != nil {
+			return nil, fmt.Errorf("failed to load certificate for %s: %w", domain, err)
 		}
 	}
-
 	return &cert, nil
 }
 
@@ -201,39 +276,25 @@ func (m *Manager) LoadCertificates() error {
 		}
 
 		domain := strings.Replace(entry.Name(), "_wildcard", "*", 1)
-		certPath := filepath.Join(m.certDir, entry.Name(), "cert.pem")
-		keyPath := filepath.Join(m.certDir, entry.Name(), "key.pem")
-
-		// Check both files exist
-		if _, err := os.Stat(certPath); os.IsNotExist(err) {
-			continue
-		}
-		if _, err := os.Stat(keyPath); os.IsNotExist(err) {
+		certPath, keyPath := m.paths(domain)
+		stamp, complete := m.stamp(domain)
+		if !complete {
 			continue
 		}
 
-		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+		cert, err := m.loadFromDisk(domain)
 		if err != nil {
-			loadErrors = append(loadErrors, fmt.Sprintf("%s: %v", domain, err))
+			loadErrors = append(loadErrors, err.Error())
 			continue
-		}
-
-		var expiresAt time.Time
-		if len(cert.Certificate) > 0 {
-			leaf, err := x509.ParseCertificate(cert.Certificate[0])
-			if err == nil {
-				cert.Leaf = leaf
-				expiresAt = leaf.NotAfter
-			}
 		}
 
 		m.mu.Lock()
-		m.certs[domain] = &cert
+		m.certs[domain], m.stamps[domain] = cert, stamp
 		m.domains[domain] = &Certificate{
 			Domain:    domain,
 			CertPath:  certPath,
 			KeyPath:   keyPath,
-			ExpiresAt: expiresAt,
+			ExpiresAt: cert.Leaf.NotAfter,
 		}
 		m.mu.Unlock()
 	}
@@ -245,16 +306,44 @@ func (m *Manager) LoadCertificates() error {
 }
 
 // GenerateSelfSigned creates a self-signed TLS certificate for development use.
-// The certificate is valid for 365 days and is also persisted to disk.
+// The certificate is valid for 365 days and is also written to disk, unless there
+// are files of somebody else.
 func (m *Manager) GenerateSelfSigned(domain string) (*tls.Certificate, error) {
+	cert, certPEM, keyPEM, err := newSelfSigned(domain)
+	if err != nil {
+		return nil, err
+	}
+	stamp := ""
+	if m.certDir != "" {
+		if err := m.writeCertToDisk(domain, certPEM, keyPEM); err != nil {
+			log.Printf("proxy: the self-signed certificate for %s stays in memory: %v", domain, err)
+		}
+		stamp, _ = m.stamp(domain)
+	}
+
+	certPath, keyPath := m.paths(domain)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.certs[domain], m.stamps[domain] = cert, stamp
+	m.domains[domain] = &Certificate{
+		Domain:    domain,
+		CertPath:  certPath,
+		KeyPath:   keyPath,
+		ExpiresAt: cert.Leaf.NotAfter,
+		AutoRenew: false, // Self-signed certs are not auto-renewed via ACME
+	}
+	return cert, nil
+}
+
+func newSelfSigned(domain string) (cert *tls.Certificate, certPEM, keyPEM []byte, err error) {
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate private key: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to generate private key: %w", err)
 	}
 
 	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate serial number: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to generate serial number: %w", err)
 	}
 
 	notBefore := time.Now()
@@ -263,7 +352,7 @@ func (m *Manager) GenerateSelfSigned(domain string) (*tls.Certificate, error) {
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
-			Organization: []string{"NexusOps Development"},
+			Organization: []string{organization},
 			CommonName:   domain,
 		},
 		NotBefore:             notBefore,
@@ -282,81 +371,54 @@ func (m *Manager) GenerateSelfSigned(domain string) (*tls.Certificate, error) {
 
 	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, &privateKey.PublicKey, privateKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create certificate: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to create certificate: %w", err)
 	}
 
-	// Persist to disk
-	if m.certDir != "" {
-		if writeErr := m.writeCertToDisk(domain, certDER, privateKey); writeErr != nil {
-			// Log but don't fail — the in-memory cert is still usable
-			_ = writeErr
-		}
-	}
-
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	keyDER, err := x509.MarshalECPrivateKey(privateKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal private key: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to marshal private key: %w", err)
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-
-	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create TLS certificate: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to create TLS certificate: %w", err)
 	}
-
-	leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
-	if err == nil {
-		tlsCert.Leaf = leaf
+	if pair.Leaf == nil {
+		if pair.Leaf, err = x509.ParseCertificate(certDER); err != nil {
+			return nil, nil, nil, err
+		}
 	}
-
-	// Update domain metadata
-	m.mu.Lock()
-	safeName := sanitizeDomainForPath(domain)
-	m.domains[domain] = &Certificate{
-		Domain:    domain,
-		CertPath:  filepath.Join(m.certDir, safeName, "cert.pem"),
-		KeyPath:   filepath.Join(m.certDir, safeName, "key.pem"),
-		ExpiresAt: notAfter,
-		AutoRenew: false, // Self-signed certs are not auto-renewed via ACME
-	}
-	m.mu.Unlock()
-
-	return &tlsCert, nil
+	return &pair, certPEM, keyPEM, nil
 }
 
-// writeCertToDisk saves a certificate and private key to the certDir.
-func (m *Manager) writeCertToDisk(domain string, certDER []byte, key *ecdsa.PrivateKey) error {
-	safeName := sanitizeDomainForPath(domain)
-	dir := filepath.Join(m.certDir, safeName)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
+// writeCertToDisk saves a self-signed certificate and its key. It only replaces
+// files that it has written itself.
+func (m *Manager) writeCertToDisk(domain string, certPEM, keyPEM []byte) error {
+	certPath, keyPath := m.paths(domain)
+	if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
+		return err
 	}
-
-	certPath := filepath.Join(dir, "cert.pem")
-	certFile, err := os.OpenFile(certPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return fmt.Errorf("failed to create cert file: %w", err)
+	if m.ours(domain) {
+		if err := errors.Join(os.Remove(certPath), os.Remove(keyPath)); err != nil {
+			return err
+		}
 	}
-	defer certFile.Close()
-	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: certDER}); err != nil {
-		return fmt.Errorf("failed to write cert PEM: %w", err)
+	for _, path := range []string{certPath, keyPath} {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("%s exists", path)
+		}
 	}
-
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		return fmt.Errorf("failed to marshal key: %w", err)
+	for path, data := range map[string][]byte{keyPath: keyPEM, certPath: certPEM} {
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		_, err = file.Write(data)
+		if err = errors.Join(err, file.Close()); err != nil {
+			return err
+		}
 	}
-	keyPath := filepath.Join(dir, "key.pem")
-	keyFile, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return fmt.Errorf("failed to create key file: %w", err)
-	}
-	defer keyFile.Close()
-	if err := pem.Encode(keyFile, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}); err != nil {
-		return fmt.Errorf("failed to write key PEM: %w", err)
-	}
-
 	return nil
 }
 

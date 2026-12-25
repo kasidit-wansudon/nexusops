@@ -91,7 +91,7 @@ Docker itself is found through the usual `DOCKER_HOST`.
 | `PROXY_BASE_DOMAIN` | | without it the first label of any name counts |
 | `PROXY_STATIC_ROUTES` | | `api=api:8080,app=frontend:3000` |
 | `PROXY_DEFAULT_TARGET` | | for names without a service |
-| `PROXY_TLS` | `off` | `files`: `<dir>/<name>/cert.pem` and `key.pem`, self-signed if missing; `acme`: Let's Encrypt |
+| `PROXY_TLS` | `off` | `files`: `<dir>/<name>/cert.pem` and `key.pem`, read again when they change, self-signed if missing (`_wildcard.example.com` holds the one for `*.example.com`); `acme`: Let's Encrypt |
 | `PROXY_CERT_DIR`, `PROXY_ACME_EMAIL` | `./data/certs` | |
 | `PROXY_RATE_LIMIT` | `100` | requests per second and client address |
 
