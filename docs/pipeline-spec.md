@@ -49,7 +49,7 @@ build:                      # leave the section out to build no image
 
 deploy:
   on_success: staging       # leave out to deploy by hand
-  provider: docker          # or kubernetes
+  provider: docker          # or kubernetes; default: the setting of the server
   strategy: rolling         # rolling, blue-green or canary
   replicas: 2
   port: 8080

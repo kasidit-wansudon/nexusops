@@ -116,7 +116,7 @@ func TestParseMinimalConfig(t *testing.T) {
 	assert.Equal(t, "minimal-project", cfg.Name)
 
 	// Defaults should be applied.
-	assert.Equal(t, "docker", cfg.Deploy.Provider)
+	assert.Empty(t, cfg.Deploy.Provider, "the server decides")
 	assert.Equal(t, "rolling", cfg.Deploy.Strategy)
 	assert.Equal(t, 1, cfg.Deploy.Replicas)
 	assert.Equal(t, 8080, cfg.Deploy.Port)

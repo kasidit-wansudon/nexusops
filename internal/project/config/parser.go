@@ -165,11 +165,9 @@ func ParseFile(path string) (*NexusOpsConfig, error) {
 	return Parse(data)
 }
 
-// applyDefaults sets sensible default values for unspecified fields.
+// applyDefaults sets sensible default values for unspecified fields. The provider
+// stays empty: its default is a setting of the server.
 func applyDefaults(config *NexusOpsConfig) {
-	if config.Deploy.Provider == "" {
-		config.Deploy.Provider = "docker"
-	}
 	if config.Deploy.Strategy == "" {
 		config.Deploy.Strategy = "rolling"
 	}
