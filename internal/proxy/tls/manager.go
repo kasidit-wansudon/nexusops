@@ -1,7 +1,6 @@
 package tls
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -27,14 +26,19 @@ type Certificate struct {
 	AutoRenew bool      `json:"auto_renew"`
 }
 
-// Manager handles TLS certificate lifecycle including loading from disk,
-// generating self-signed certificates for development, and automatic renewal.
+// Manager serves certificates from a directory and makes self-signed ones for
+// names it has none for. Certificates from Let's Encrypt are the business of
+// golang.org/x/crypto/acme/autocert, see cmd/proxy.
 type Manager struct {
 	certDir string
 	email   string
 	domains map[string]*Certificate
 	certs   map[string]*tls.Certificate
 	mu      sync.RWMutex
+
+	// Allow decides for which names certificates are looked up or made; nil means
+	// all names. Set it on a server that is reachable from outside.
+	Allow func(domain string) bool
 }
 
 // NewManager creates a new TLS Manager. certDir is the directory where certificates
@@ -57,6 +61,12 @@ func (m *Manager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, 
 	}
 
 	domain := strings.ToLower(hello.ServerName)
+	if m.Allow != nil && !m.Allow(domain) {
+		return nil, fmt.Errorf("no service is published as %q", domain)
+	}
+	if strings.ContainsAny(domain, `/\`) || strings.Contains(domain, "..") {
+		return nil, fmt.Errorf("invalid server name %q", domain)
+	}
 
 	// Check in-memory cache
 	m.mu.RLock()
@@ -190,9 +200,9 @@ func (m *Manager) LoadCertificates() error {
 			continue
 		}
 
-		domain := entry.Name()
-		certPath := filepath.Join(m.certDir, domain, "cert.pem")
-		keyPath := filepath.Join(m.certDir, domain, "key.pem")
+		domain := strings.Replace(entry.Name(), "_wildcard", "*", 1)
+		certPath := filepath.Join(m.certDir, entry.Name(), "cert.pem")
+		keyPath := filepath.Join(m.certDir, entry.Name(), "key.pem")
 
 		// Check both files exist
 		if _, err := os.Stat(certPath); os.IsNotExist(err) {
@@ -224,7 +234,6 @@ func (m *Manager) LoadCertificates() error {
 			CertPath:  certPath,
 			KeyPath:   keyPath,
 			ExpiresAt: expiresAt,
-			AutoRenew: true,
 		}
 		m.mu.Unlock()
 	}
@@ -348,59 +357,6 @@ func (m *Manager) writeCertToDisk(domain string, certDER []byte, key *ecdsa.Priv
 		return fmt.Errorf("failed to write key PEM: %w", err)
 	}
 
-	return nil
-}
-
-// RenewCertificates checks all managed domains and renews certificates that
-// are expiring within the next 30 days. In production, this would use the ACME
-// protocol; for now, it regenerates self-signed certificates as a placeholder.
-func (m *Manager) RenewCertificates(ctx context.Context) error {
-	m.mu.RLock()
-	domainsToRenew := make([]string, 0)
-	renewalThreshold := time.Now().Add(30 * 24 * time.Hour)
-
-	for domain, certInfo := range m.domains {
-		if !certInfo.AutoRenew {
-			continue
-		}
-		if certInfo.ExpiresAt.IsZero() || certInfo.ExpiresAt.Before(renewalThreshold) {
-			domainsToRenew = append(domainsToRenew, domain)
-		}
-	}
-	m.mu.RUnlock()
-
-	if len(domainsToRenew) == 0 {
-		return nil
-	}
-
-	var renewErrors []string
-
-	for _, domain := range domainsToRenew {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		// In production, this would perform ACME challenge-response with Let's Encrypt.
-		// For now, generate a new self-signed certificate as a placeholder.
-		cert, err := m.GenerateSelfSigned(domain)
-		if err != nil {
-			renewErrors = append(renewErrors, fmt.Sprintf("%s: %v", domain, err))
-			continue
-		}
-
-		m.mu.Lock()
-		m.certs[domain] = cert
-		if info, exists := m.domains[domain]; exists {
-			info.ExpiresAt = time.Now().Add(365 * 24 * time.Hour)
-		}
-		m.mu.Unlock()
-	}
-
-	if len(renewErrors) > 0 {
-		return fmt.Errorf("failed to renew some certificates: %s", strings.Join(renewErrors, "; "))
-	}
 	return nil
 }
 

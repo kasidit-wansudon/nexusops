@@ -270,3 +270,36 @@ func TestGenerateSelfSignedWildcard(t *testing.T) {
 		t.Error("DNSNames should contain 'example.com' (base domain for wildcard)")
 	}
 }
+
+func TestOnlyAllowedNamesGetACertificate(t *testing.T) {
+	m := NewManager(t.TempDir(), "")
+	m.Allow = func(domain string) bool { return domain == "shop.example.com" }
+	if _, err := m.GetCertificate(&tls.ClientHelloInfo{ServerName: "random.example.com"}); err == nil {
+		t.Error("a name without a service got a certificate")
+	}
+	if _, err := m.GetCertificate(&tls.ClientHelloInfo{ServerName: "shop.example.com"}); err != nil {
+		t.Errorf("shop.example.com: %v", err)
+	}
+	m.Allow = nil
+	if _, err := m.GetCertificate(&tls.ClientHelloInfo{ServerName: "../../outside"}); err == nil {
+		t.Error("a name with a path was accepted")
+	}
+}
+
+func TestWildcardIsLoadedFromDisk(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := NewManager(dir, "").GenerateSelfSigned("*.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(dir, "")
+	if err := m.LoadCertificates(); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := m.GetCertificate(&tls.ClientHelloInfo{ServerName: "shop.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cert.Leaf.Subject.CommonName != "*.example.com" {
+		t.Errorf("got the certificate of %s", cert.Leaf.Subject.CommonName)
+	}
+}

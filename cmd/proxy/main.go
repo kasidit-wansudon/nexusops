@@ -1,213 +1,161 @@
+// The reverse proxy: it sends <service>.<domain> to the containers that the API
+// server has announced.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
-	"github.com/kasidit-wansudon/nexusops/internal/proxy/loadbalancer"
+	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/kasidit-wansudon/nexusops/internal/pkg/config"
+	"github.com/kasidit-wansudon/nexusops/internal/proxy/admin"
 	"github.com/kasidit-wansudon/nexusops/internal/proxy/ratelimit"
 	"github.com/kasidit-wansudon/nexusops/internal/proxy/router"
-	proxyTLS "github.com/kasidit-wansudon/nexusops/internal/proxy/tls"
+	proxytls "github.com/kasidit-wansudon/nexusops/internal/proxy/tls"
 )
 
-const (
-	version    = "1.0.0"
-	httpPort   = 80
-	httpsPort  = 443
-	adminPort  = 8082
-)
-
-type ProxyServer struct {
-	router      *router.Router
-	tlsManager  *proxyTLS.Manager
-	pool        *loadbalancer.Pool
-	rateLimiter *ratelimit.Limiter
-}
+var version = "dev"
 
 func main() {
-	fmt.Printf("NexusOps Reverse Proxy v%s\n", version)
+	if err := run(); err != nil {
+		log.Fatalf("proxy: %v", err)
+	}
+}
 
-	certDir := getEnv("TLS_CERT_DIR", "/tmp/nexusops/certs")
-	email := getEnv("TLS_EMAIL", "admin@nexusops.dev")
-	defaultTarget := getEnv("DEFAULT_TARGET", "localhost:8080")
-
-	proxyRouter := router.NewRouter(defaultTarget)
-	tlsManager := proxyTLS.NewManager(certDir, email)
-	pool := loadbalancer.NewPool()
-	limiter := ratelimit.NewLimiter(100, 200)
-
-	proxy := &ProxyServer{
-		router:      proxyRouter,
-		tlsManager:  tlsManager,
-		pool:        pool,
-		rateLimiter: limiter,
+func run() error {
+	token := os.Getenv("PROXY_TOKEN")
+	if token == "" {
+		return errors.New("PROXY_TOKEN is not set; without it nobody could change the routes")
+	}
+	rate, err := strconv.ParseFloat(config.Env("PROXY_RATE_LIMIT", "100"), 64)
+	if err != nil || rate <= 0 {
+		return errors.New("PROXY_RATE_LIMIT must be a positive number of requests per second")
 	}
 
-	if err := tlsManager.LoadCertificates(); err != nil {
-		log.Printf("Warning: Could not load TLS certificates: %v", err)
+	routes := router.NewRouter(os.Getenv("PROXY_DEFAULT_TARGET"))
+	routes.BaseDomain = strings.ToLower(os.Getenv("PROXY_BASE_DOMAIN"))
+	for _, entry := range strings.Split(os.Getenv("PROXY_STATIC_ROUTES"), ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		name, target, _ := strings.Cut(entry, "=")
+		if err := routes.AddStatic(name, target); err != nil {
+			return fmt.Errorf("PROXY_STATIC_ROUTES: %w", err)
+		}
 	}
 
-	pool.AddService("api", "round-robin")
-	pool.AddService("frontend", "round-robin")
+	limiter := ratelimit.NewLimiter(rate, int(2*rate)+1)
+	services := limiter.Middleware(ratelimit.RemoteAddrKeyFunc)(routes)
+	plain := services
 
-	setupDefaultRoutes(proxyRouter)
+	servers := []*http.Server{{
+		Addr:              config.Env("PROXY_ADMIN_ADDR", "127.0.0.1:8082"),
+		Handler:           admin.Handler(routes, token, version),
+		ReadHeaderTimeout: 10 * time.Second,
+	}}
 
-	handler := buildHandler(proxy)
-
-	httpSrv := &http.Server{
-		Addr:         fmt.Sprintf(":%d", httpPort),
-		Handler:      handler,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  120 * time.Second,
+	certDir := config.Env("PROXY_CERT_DIR", "./data/certs")
+	certs := proxytls.NewManager(certDir, "")
+	certs.Allow = routes.Has
+	secure := &http.Server{
+		Addr: config.Env("PROXY_HTTPS_ADDR", ":443"), Handler: services,
+		TLSConfig: certs.GetTLSConfig(), ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	adminMux := http.NewServeMux()
-	adminMux.HandleFunc("/health", proxy.adminHealth)
-	adminMux.HandleFunc("/routes", proxy.adminRoutes)
-	adminMux.HandleFunc("/routes/add", proxy.adminAddRoute)
-	adminMux.HandleFunc("/routes/remove", proxy.adminRemoveRoute)
-	adminMux.HandleFunc("/stats", proxy.adminStats)
-
-	adminSrv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", adminPort),
-		Handler: adminMux,
+	toHTTPS := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if i := strings.LastIndex(host, ":"); i > 0 {
+			host = host[:i]
+		}
+		if !routes.Has(host) {
+			http.Error(w, "no route found", http.StatusBadGateway)
+			return
+		}
+		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusPermanentRedirect)
+	})
+	switch mode := config.Env("PROXY_TLS", "off"); mode {
+	case "off":
+	case "files":
+		if err := certs.LoadCertificates(); err != nil {
+			return err
+		}
+		plain = toHTTPS
+		servers = append(servers, secure)
+	case "acme":
+		if routes.BaseDomain == "" {
+			return errors.New("PROXY_TLS=acme needs PROXY_BASE_DOMAIN")
+		}
+		letsEncrypt := &autocert.Manager{
+			Prompt: autocert.AcceptTOS,
+			Email:  os.Getenv("PROXY_ACME_EMAIL"),
+			Cache:  autocert.DirCache(filepath.Join(certDir, "acme")),
+			HostPolicy: func(_ context.Context, host string) error {
+				if !routes.Has(host) {
+					return fmt.Errorf("no service is published as %q", host)
+				}
+				return nil
+			},
+		}
+		secure.TLSConfig = letsEncrypt.TLSConfig()
+		plain = letsEncrypt.HTTPHandler(toHTTPS)
+		servers = append(servers, secure)
+	default:
+		return fmt.Errorf("PROXY_TLS=%q: use off, files or acme", mode)
 	}
+	servers = append(servers, &http.Server{
+		Addr: config.Env("PROXY_HTTP_ADDR", ":80"), Handler: plain,
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	go func() {
-		ticker := time.NewTicker(5 * time.Minute)
-		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				limiter.Cleanup(1 * time.Hour)
+			case <-time.After(10 * time.Second):
+				routes.CheckBackends(ctx)
+				limiter.Cleanup(time.Hour)
 			}
 		}
 	}()
 
-	go func() {
-		log.Printf("HTTP proxy listening on :%d", httpPort)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("HTTP server error: %v (this is normal if port %d is unavailable)", err, httpPort)
-		}
-	}()
-
-	go func() {
-		log.Printf("Admin API listening on :%d", adminPort)
-		if err := adminSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("Admin server error: %v", err)
-		}
-	}()
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
-	log.Println("Proxy shutting down...")
-	cancel()
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer shutdownCancel()
-
-	httpSrv.Shutdown(shutdownCtx)
-	adminSrv.Shutdown(shutdownCtx)
-
-	log.Println("Proxy stopped")
-}
-
-func buildHandler(proxy *ProxyServer) http.Handler {
-	rateLimited := proxy.rateLimiter.Middleware(ratelimit.IPKeyFunc)(proxy.router)
-	return rateLimited
-}
-
-func setupDefaultRoutes(r *router.Router) {
-	r.AddRoute("api", "localhost:8080", "nexusops", "production")
-	r.AddRoute("app", "localhost:3000", "nexusops", "production")
-	r.AddRoute("monitor", "localhost:9090", "nexusops", "production")
-}
-
-func (p *ProxyServer) adminHealth(w http.ResponseWriter, r *http.Request) {
-	routes := p.router.ListRoutes()
-	fmt.Fprintf(w, `{"status":"healthy","routes":%d,"version":"%s"}`, len(routes), version)
-}
-
-func (p *ProxyServer) adminRoutes(w http.ResponseWriter, r *http.Request) {
-	routes := p.router.ListRoutes()
-	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"routes":[`)
-	for i, route := range routes {
-		if i > 0 {
-			fmt.Fprintf(w, ",")
-		}
-		fmt.Fprintf(w, `{"subdomain":"%s","target":"%s","project_id":"%s","active":%t}`,
-			route.Subdomain, route.Target, route.ProjectID, route.Active)
-	}
-	fmt.Fprintf(w, `]}`)
-}
-
-func (p *ProxyServer) adminAddRoute(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	subdomain := r.FormValue("subdomain")
-	target := r.FormValue("target")
-	projectID := r.FormValue("project_id")
-	env := r.FormValue("environment")
-
-	if subdomain == "" || target == "" {
-		http.Error(w, "subdomain and target required", http.StatusBadRequest)
-		return
+	failed := make(chan error, len(servers))
+	for _, srv := range servers {
+		go func() {
+			log.Printf("proxy %s listens on %s", version, srv.Addr)
+			var err error
+			if srv.TLSConfig != nil {
+				err = srv.ListenAndServeTLS("", "")
+			} else {
+				err = srv.ListenAndServe()
+			}
+			if !errors.Is(err, http.ErrServerClosed) {
+				failed <- fmt.Errorf("%s: %w", srv.Addr, err)
+			}
+		}()
 	}
 
-	if err := p.router.AddRoute(subdomain, target, projectID, env); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+	var result error
+	select {
+	case <-ctx.Done():
+	case result = <-failed:
 	}
-
-	fmt.Fprintf(w, `{"status":"added","subdomain":"%s","target":"%s"}`, subdomain, target)
-}
-
-func (p *ProxyServer) adminRemoveRoute(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for _, srv := range servers {
+		_ = srv.Shutdown(shutdown)
 	}
-	subdomain := r.FormValue("subdomain")
-	if subdomain == "" {
-		http.Error(w, "subdomain required", http.StatusBadRequest)
-		return
-	}
-	p.router.RemoveRoute(subdomain)
-	fmt.Fprintf(w, `{"status":"removed","subdomain":"%s"}`, subdomain)
-}
-
-func (p *ProxyServer) adminStats(w http.ResponseWriter, r *http.Request) {
-	routes := p.router.ListRoutes()
-	activeCount := 0
-	for _, route := range routes {
-		if route.Active {
-			activeCount++
-		}
-	}
-	fmt.Fprintf(w, `{"total_routes":%d,"active_routes":%d,"version":"%s"}`,
-		len(routes), activeCount, version)
-}
-
-func getEnv(key, defaultValue string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return defaultValue
+	return result
 }

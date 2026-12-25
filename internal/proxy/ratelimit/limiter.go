@@ -200,6 +200,16 @@ func IPKeyFunc(r *http.Request) string {
 	return host
 }
 
+// RemoteAddrKeyFunc uses the address of the connection. Use it when clients
+// connect directly: they could write any address into a header.
+func RemoteAddrKeyFunc(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
 // RouteKeyFunc uses the request's Host header as the rate limit key,
 // applying rate limits per route/subdomain.
 func RouteKeyFunc(r *http.Request) string {

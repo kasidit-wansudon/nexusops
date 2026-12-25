@@ -22,6 +22,8 @@ type Backend struct {
 type Balancer interface {
 	// Next returns the next healthy backend according to the balancing strategy.
 	Next() (*Backend, error)
+	// Done must be called when the request that Next was asked for has ended.
+	Done(b *Backend)
 	// AddBackend adds a backend server to the pool.
 	AddBackend(b *Backend)
 	// RemoveBackend removes a backend by its address.
@@ -35,6 +37,20 @@ var errNoBackends = fmt.Errorf("no backends available")
 
 // errNoHealthyBackends is returned when all backends are unhealthy.
 var errNoHealthyBackends = fmt.Errorf("no healthy backends available")
+
+// New creates an empty balancer. Supported strategies: "round-robin",
+// "weighted", "least-connections".
+func New(strategy string) (Balancer, error) {
+	switch strategy {
+	case "round-robin":
+		return NewRoundRobin(), nil
+	case "weighted":
+		return NewWeighted(), nil
+	case "least-connections":
+		return NewLeastConnections(), nil
+	}
+	return nil, fmt.Errorf("unknown balancing strategy %q: supported strategies are round-robin, weighted, least-connections", strategy)
+}
 
 // --- RoundRobin ---
 
@@ -98,12 +114,16 @@ func (rr *RoundRobin) RemoveBackend(address string) {
 	}
 }
 
+// Done does nothing: this strategy does not count connections.
+func (rr *RoundRobin) Done(*Backend) {}
+
 // HealthCheck performs TCP health checks on all backends, marking them
 // healthy or unhealthy based on connection success.
 func (rr *RoundRobin) HealthCheck(ctx context.Context) {
-	rr.mu.Lock()
-	defer rr.mu.Unlock()
-	performHealthChecks(ctx, rr.backends)
+	rr.mu.RLock()
+	backends := append([]*Backend{}, rr.backends...)
+	rr.mu.RUnlock()
+	performHealthChecks(ctx, &rr.mu, backends)
 }
 
 // --- Weighted (Smooth Weighted Round-Robin) ---
@@ -205,16 +225,18 @@ func (w *Weighted) RemoveBackend(address string) {
 	}
 }
 
+// Done does nothing: this strategy does not count connections.
+func (w *Weighted) Done(*Backend) {}
+
 // HealthCheck performs TCP health checks on all weighted backends.
 func (w *Weighted) HealthCheck(ctx context.Context) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
+	w.mu.RLock()
 	backends := make([]*Backend, len(w.entries))
 	for i, e := range w.entries {
 		backends[i] = e.backend
 	}
-	performHealthChecks(ctx, backends)
+	w.mu.RUnlock()
+	performHealthChecks(ctx, &w.mu, backends)
 }
 
 // --- LeastConnections ---
@@ -265,6 +287,9 @@ func (lc *LeastConnections) Next() (*Backend, error) {
 	return best, nil
 }
 
+// Done reduces the number of active connections of a backend.
+func (lc *LeastConnections) Done(b *Backend) { atomic.AddInt64(&b.ActiveConnections, -1) }
+
 // AddBackend adds a backend to the least-connections pool.
 func (lc *LeastConnections) AddBackend(b *Backend) {
 	if b.Weight == 0 {
@@ -290,9 +315,10 @@ func (lc *LeastConnections) RemoveBackend(address string) {
 
 // HealthCheck performs TCP health checks on all backends.
 func (lc *LeastConnections) HealthCheck(ctx context.Context) {
-	lc.mu.Lock()
-	defer lc.mu.Unlock()
-	performHealthChecks(ctx, lc.backends)
+	lc.mu.RLock()
+	backends := append([]*Backend{}, lc.backends...)
+	lc.mu.RUnlock()
+	performHealthChecks(ctx, &lc.mu, backends)
 }
 
 // --- Pool ---
@@ -320,16 +346,9 @@ func (p *Pool) AddService(name string, strategy string) error {
 		return fmt.Errorf("service %q already exists", name)
 	}
 
-	var balancer Balancer
-	switch strategy {
-	case "round-robin":
-		balancer = NewRoundRobin()
-	case "weighted":
-		balancer = NewWeighted()
-	case "least-connections":
-		balancer = NewLeastConnections()
-	default:
-		return fmt.Errorf("unknown balancing strategy %q: supported strategies are round-robin, weighted, least-connections", strategy)
+	balancer, err := New(strategy)
+	if err != nil {
+		return err
 	}
 
 	p.balancers[name] = balancer
@@ -373,8 +392,9 @@ func (p *Pool) HealthCheckAll(ctx context.Context) {
 // --- Shared Utilities ---
 
 // performHealthChecks runs TCP dial checks against all backends, updating
-// their Healthy status and LastCheck timestamp.
-func performHealthChecks(ctx context.Context, backends []*Backend) {
+// their Healthy status and LastCheck timestamp. The lock of the balancer is only
+// taken to write the result, so that traffic goes on during the checks.
+func performHealthChecks(ctx context.Context, mu *sync.RWMutex, backends []*Backend) {
 	const timeout = 2 * time.Second
 
 	var wg sync.WaitGroup
@@ -391,13 +411,15 @@ func performHealthChecks(ctx context.Context, backends []*Backend) {
 
 			dialer := net.Dialer{Timeout: timeout}
 			conn, err := dialer.DialContext(ctx, "tcp", backend.Address)
-			backend.LastCheck = time.Now()
-			if err != nil {
-				backend.Healthy = false
-				return
+			if err == nil {
+				conn.Close()
+			} else if ctx.Err() != nil {
+				return // stopped, not unhealthy
 			}
-			conn.Close()
-			backend.Healthy = true
+			mu.Lock()
+			defer mu.Unlock()
+			backend.LastCheck = time.Now()
+			backend.Healthy = err == nil
 		}(b)
 	}
 	wg.Wait()
