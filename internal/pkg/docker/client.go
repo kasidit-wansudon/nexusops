@@ -1,24 +1,30 @@
 package docker
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
 	"github.com/docker/docker/pkg/archive"
+	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
 )
 
 // DockerClient wraps the Docker SDK client with higher-level operations
 // needed by the NexusOps platform.
 type DockerClient struct {
-	cli *client.Client
+	cli client.APIClient
 }
 
 // ContainerConfig holds the parameters for creating a new container.
@@ -31,6 +37,27 @@ type ContainerConfig struct {
 	Cmd     []string          `json:"cmd"`
 	WorkDir string            `json:"work_dir"`
 	Labels  map[string]string `json:"labels"`
+
+	Entrypoint []string `json:"entrypoint"`
+	// VolumeMounts maps named volumes to paths inside the container.
+	VolumeMounts map[string]string `json:"volume_mounts"`
+	// Network is the network the container joins; Aliases are its extra names there.
+	Network string   `json:"network"`
+	Aliases []string `json:"aliases"`
+	// PublishPort publishes this container port on a free port of 127.0.0.1.
+	PublishPort int `json:"publish_port"`
+	// NanoCPUs and MemoryBytes limit the container; 0 means no limit.
+	NanoCPUs    int64 `json:"nano_cpus"`
+	MemoryBytes int64 `json:"memory_bytes"`
+	// Restart keeps the container running until it is stopped on purpose.
+	Restart bool `json:"restart"`
+}
+
+// ContainerState is what an inspection tells about one container.
+type ContainerState struct {
+	Running  bool
+	ExitCode int
+	HostPort int // port on the host that leads to PublishPort, 0 if none
 }
 
 // ContainerInfo summarizes a running or stopped container.
@@ -91,6 +118,19 @@ func (d *DockerClient) APIClient() client.APIClient {
 	return d.cli
 }
 
+// NewFromAPI wraps an existing Docker API client.
+func NewFromAPI(cli client.APIClient) *DockerClient {
+	return &DockerClient{cli: cli}
+}
+
+// Ping checks that the Docker daemon answers.
+func (d *DockerClient) Ping(ctx context.Context) error {
+	if _, err := d.cli.Ping(ctx); err != nil {
+		return fmt.Errorf("docker: daemon does not answer: %w", err)
+	}
+	return nil
+}
+
 // Close releases the underlying Docker client resources.
 func (d *DockerClient) Close() error {
 	return d.cli.Close()
@@ -104,11 +144,52 @@ func (d *DockerClient) PullImage(ctx context.Context, imageName string) error {
 	}
 	defer reader.Close()
 
-	// Consume the pull output to completion.
-	if _, err := io.Copy(io.Discard, reader); err != nil {
-		return fmt.Errorf("docker: reading pull output for %s: %w", imageName, err)
+	// The daemon answers 200 first and reports a failure inside the stream.
+	if err := readProgress(reader, nil); err != nil {
+		return fmt.Errorf("docker: pulling image %s: %w", imageName, err)
 	}
 	return nil
+}
+
+// EnsureImage makes an image available: it pulls the newest version and falls
+// back to a local image of the same name, for example one that a pipeline has
+// built and that exists in no registry.
+func (d *DockerClient) EnsureImage(ctx context.Context, imageName string) error {
+	pullErr := d.PullImage(ctx, imageName)
+	if pullErr == nil {
+		return nil
+	}
+	if _, _, err := d.cli.ImageInspectWithRaw(ctx, imageName); err == nil {
+		return nil
+	}
+	return pullErr
+}
+
+// readProgress consumes the JSON message stream of a pull or build, passes the
+// text to onLine and returns the error the daemon reported in it, if any.
+func readProgress(r io.Reader, onLine func(string)) error {
+	dec := json.NewDecoder(r)
+	for {
+		var msg struct {
+			Stream string `json:"stream"`
+			Error  string `json:"error"`
+		}
+		if err := dec.Decode(&msg); err == io.EOF {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("reading progress: %w", err)
+		}
+		if msg.Error != "" {
+			return fmt.Errorf("%s", msg.Error)
+		}
+		if onLine != nil {
+			for _, line := range strings.Split(strings.TrimRight(msg.Stream, "\n"), "\n") {
+				if line != "" {
+					onLine(line)
+				}
+			}
+		}
+	}
 }
 
 // CreateContainer creates a new container from the given configuration and
@@ -134,6 +215,12 @@ func (d *DockerClient) CreateContainer(ctx context.Context, cfg ContainerConfig)
 		}
 	}
 
+	if cfg.PublishPort > 0 {
+		cp := nat.Port(fmt.Sprintf("%d/tcp", cfg.PublishPort))
+		exposedPorts[cp] = struct{}{}
+		portBindings[cp] = []nat.PortBinding{{HostIP: "127.0.0.1"}}
+	}
+
 	// Build volume binds.
 	var binds []string
 	for hostPath, containerPath := range cfg.Volumes {
@@ -145,6 +232,7 @@ func (d *DockerClient) CreateContainer(ctx context.Context, cfg ContainerConfig)
 		Env:          envSlice,
 		Cmd:          cfg.Cmd,
 		WorkingDir:   cfg.WorkDir,
+		Entrypoint:   cfg.Entrypoint,
 		ExposedPorts: exposedPorts,
 		Labels:       cfg.Labels,
 	}
@@ -152,9 +240,23 @@ func (d *DockerClient) CreateContainer(ctx context.Context, cfg ContainerConfig)
 	hostCfg := &container.HostConfig{
 		PortBindings: portBindings,
 		Binds:        binds,
+		Resources:    container.Resources{NanoCPUs: cfg.NanoCPUs, Memory: cfg.MemoryBytes},
+	}
+	for name, path := range cfg.VolumeMounts {
+		hostCfg.Mounts = append(hostCfg.Mounts, mount.Mount{Type: mount.TypeVolume, Source: name, Target: path})
+	}
+	if cfg.Restart {
+		hostCfg.RestartPolicy = container.RestartPolicy{Name: container.RestartPolicyUnlessStopped}
+	}
+	var netCfg *network.NetworkingConfig
+	if cfg.Network != "" {
+		hostCfg.NetworkMode = container.NetworkMode(cfg.Network)
+		netCfg = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{
+			cfg.Network: {Aliases: cfg.Aliases},
+		}}
 	}
 
-	resp, err := d.cli.ContainerCreate(ctx, containerCfg, hostCfg, nil, nil, cfg.Name)
+	resp, err := d.cli.ContainerCreate(ctx, containerCfg, hostCfg, netCfg, nil, cfg.Name)
 	if err != nil {
 		return "", fmt.Errorf("docker: creating container %s: %w", cfg.Name, err)
 	}
@@ -168,6 +270,137 @@ func (d *DockerClient) StartContainer(ctx context.Context, id string) error {
 		return fmt.Errorf("docker: starting container %s: %w", id, err)
 	}
 	return nil
+}
+
+// Inspect returns the state of a container.
+func (d *DockerClient) Inspect(ctx context.Context, id string) (*ContainerState, error) {
+	info, err := d.cli.ContainerInspect(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("docker: inspecting container %s: %w", id, err)
+	}
+	state := &ContainerState{}
+	if info.ContainerJSONBase != nil && info.State != nil {
+		state.Running = info.State.Running
+		state.ExitCode = info.State.ExitCode
+	}
+	if info.NetworkSettings != nil {
+		for _, bindings := range info.NetworkSettings.Ports {
+			for _, b := range bindings {
+				if port, err := strconv.Atoi(b.HostPort); err == nil && port > 0 {
+					state.HostPort = port
+				}
+			}
+		}
+	}
+	return state, nil
+}
+
+// IsNotFound reports whether err means that the container, image or volume does
+// not exist (any more).
+func IsNotFound(err error) bool {
+	return errdefs.IsNotFound(err)
+}
+
+// CreateVolume creates a named volume.
+func (d *DockerClient) CreateVolume(ctx context.Context, name string, labels map[string]string) error {
+	if _, err := d.cli.VolumeCreate(ctx, volume.CreateOptions{Name: name, Labels: labels}); err != nil {
+		return fmt.Errorf("docker: creating volume %s: %w", name, err)
+	}
+	return nil
+}
+
+// RemoveVolume deletes a named volume.
+func (d *DockerClient) RemoveVolume(ctx context.Context, name string) error {
+	if err := d.cli.VolumeRemove(ctx, name, true); err != nil {
+		return fmt.Errorf("docker: removing volume %s: %w", name, err)
+	}
+	return nil
+}
+
+// EnsureNetwork creates a bridge network unless one with this name exists.
+func (d *DockerClient) EnsureNetwork(ctx context.Context, name string) error {
+	if _, err := d.cli.NetworkInspect(ctx, name, types.NetworkInspectOptions{}); err == nil {
+		return nil
+	}
+	if _, err := d.cli.NetworkCreate(ctx, name, types.NetworkCreate{Driver: "bridge"}); err != nil {
+		return fmt.Errorf("docker: creating network %s: %w", name, err)
+	}
+	return nil
+}
+
+// RemoveNetwork deletes a network.
+func (d *DockerClient) RemoveNetwork(ctx context.Context, name string) error {
+	if err := d.cli.NetworkRemove(ctx, name); err != nil {
+		return fmt.Errorf("docker: removing network %s: %w", name, err)
+	}
+	return nil
+}
+
+// KillContainer stops a container at once.
+func (d *DockerClient) KillContainer(ctx context.Context, id string) error {
+	if err := d.cli.ContainerKill(ctx, id, "SIGKILL"); err != nil {
+		return fmt.Errorf("docker: killing container %s: %w", id, err)
+	}
+	return nil
+}
+
+// CopyFrom returns a tar stream of a path inside a container. The container
+// does not need to run.
+func (d *DockerClient) CopyFrom(ctx context.Context, id, path string) (io.ReadCloser, error) {
+	rc, _, err := d.cli.CopyFromContainer(ctx, id, path)
+	if err != nil {
+		return nil, fmt.Errorf("docker: copying %s from container: %w", path, err)
+	}
+	return rc, nil
+}
+
+// CopyTo unpacks a tar stream into a directory of a container.
+func (d *DockerClient) CopyTo(ctx context.Context, id, dir string, archive io.Reader) error {
+	if err := d.cli.CopyToContainer(ctx, id, dir, archive, types.CopyToContainerOptions{}); err != nil {
+		return fmt.Errorf("docker: copying into %s of container: %w", dir, err)
+	}
+	return nil
+}
+
+// FollowLogs writes the output of a container to stdout and stderr until the
+// container stops or ctx ends. since is empty or a timestamp Docker accepts.
+func (d *DockerClient) FollowLogs(ctx context.Context, id, since string, stdout, stderr io.Writer) error {
+	rc, err := d.cli.ContainerLogs(ctx, id, container.LogsOptions{
+		ShowStdout: true, ShowStderr: true, Follow: true, Since: since,
+	})
+	if err != nil {
+		return fmt.Errorf("docker: getting logs for container %s: %w", id, err)
+	}
+	defer rc.Close()
+	// Without a terminal Docker mixes both streams into one, with a header
+	// before every piece.
+	if _, err := stdcopy.StdCopy(stdout, stderr, rc); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("docker: reading logs for container %s: %w", id, err)
+	}
+	return nil
+}
+
+// Usage returns the current CPU use (1.0 = one core) and memory use in bytes.
+func (d *DockerClient) Usage(ctx context.Context, id string) (cpu float64, memory float64, err error) {
+	resp, err := d.cli.ContainerStats(ctx, id, false)
+	if err != nil {
+		return 0, 0, fmt.Errorf("docker: reading usage of container %s: %w", id, err)
+	}
+	defer resp.Body.Close()
+	var stats types.StatsJSON
+	if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+		return 0, 0, fmt.Errorf("docker: reading usage of container %s: %w", id, err)
+	}
+	used := float64(stats.CPUStats.CPUUsage.TotalUsage) - float64(stats.PreCPUStats.CPUUsage.TotalUsage)
+	system := float64(stats.CPUStats.SystemUsage) - float64(stats.PreCPUStats.SystemUsage)
+	if used > 0 && system > 0 {
+		cores := float64(stats.CPUStats.OnlineCPUs)
+		if cores == 0 {
+			cores = 1
+		}
+		cpu = used / system * cores
+	}
+	return cpu, float64(stats.MemoryStats.Usage), nil
 }
 
 // StopContainer gracefully stops a running container with the given timeout.
@@ -191,22 +424,6 @@ func (d *DockerClient) RemoveContainer(ctx context.Context, id string, force boo
 		return fmt.Errorf("docker: removing container %s: %w", id, err)
 	}
 	return nil
-}
-
-// ContainerLogs returns an io.ReadCloser streaming the combined stdout/stderr
-// logs of a container.
-func (d *DockerClient) ContainerLogs(ctx context.Context, id string) (io.ReadCloser, error) {
-	opts := container.LogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-		Follow:     true,
-		Timestamps: true,
-	}
-	reader, err := d.cli.ContainerLogs(ctx, id, opts)
-	if err != nil {
-		return nil, fmt.Errorf("docker: getting logs for container %s: %w", id, err)
-	}
-	return reader, nil
 }
 
 // ListContainers returns information about all containers (running and stopped).
@@ -268,54 +485,43 @@ func (d *DockerClient) WaitForContainer(ctx context.Context, id string) (int64, 
 	return -1, nil
 }
 
-// BuildImage builds a Docker image from the specified build context.
+// BuildImage builds a Docker image from a directory on this machine.
 func (d *DockerClient) BuildImage(ctx context.Context, cfg BuildConfig) error {
-	dockerfile := cfg.Dockerfile
-	if dockerfile == "" {
-		dockerfile = "Dockerfile"
-	}
-
 	tar, err := archive.TarWithOptions(cfg.ContextPath, &archive.TarOptions{})
 	if err != nil {
 		return fmt.Errorf("docker: creating build context tar from %s: %w", cfg.ContextPath, err)
 	}
 	defer tar.Close()
+	return d.BuildImageFrom(ctx, tar, cfg, nil)
+}
 
+// BuildImageFrom builds a Docker image from a build context that is already a
+// tar stream. Every line of the build output is passed to onLine.
+func (d *DockerClient) BuildImageFrom(ctx context.Context, buildContext io.Reader, cfg BuildConfig, onLine func(string)) error {
+	dockerfile := cfg.Dockerfile
+	if dockerfile == "" {
+		dockerfile = "Dockerfile"
+	}
 	buildArgs := make(map[string]*string)
 	for k, v := range cfg.BuildArgs {
-		val := v // avoid capturing loop variable
-		buildArgs[k] = &val
+		buildArgs[k] = &v
 	}
 
-	opts := types.ImageBuildOptions{
+	resp, err := d.cli.ImageBuild(ctx, buildContext, types.ImageBuildOptions{
 		Tags:       cfg.Tags,
 		Dockerfile: dockerfile,
 		BuildArgs:  buildArgs,
 		NoCache:    cfg.NoCache,
 		Remove:     true,
 		Target:     cfg.Target,
-	}
-
-	resp, err := d.cli.ImageBuild(ctx, tar, opts)
+	})
 	if err != nil {
 		return fmt.Errorf("docker: building image: %w", err)
 	}
 	defer resp.Body.Close()
-
-	// Stream the build output and check for errors.
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		var msg struct {
-			Error string `json:"error"`
-		}
-		if err := json.Unmarshal(scanner.Bytes(), &msg); err == nil && msg.Error != "" {
-			return fmt.Errorf("docker: build error: %s", msg.Error)
-		}
+	if err := readProgress(resp.Body, onLine); err != nil {
+		return fmt.Errorf("docker: building image: %w", err)
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("docker: reading build output: %w", err)
-	}
-
 	return nil
 }
 

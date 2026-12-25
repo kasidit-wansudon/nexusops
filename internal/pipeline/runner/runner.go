@@ -1,397 +1,765 @@
+// Package runner executes pipelines. Every step runs in its own Docker
+// container; the steps of one run share a volume that holds the checked-out
+// repository and is mounted at /workspace.
 package runner
 
 import (
+	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
-
 	"github.com/kasidit-wansudon/nexusops/internal/pipeline/artifact"
+	"github.com/kasidit-wansudon/nexusops/internal/pipeline/cache"
 	logpkg "github.com/kasidit-wansudon/nexusops/internal/pipeline/log"
 	"github.com/kasidit-wansudon/nexusops/internal/pipeline/parser"
+	"github.com/kasidit-wansudon/nexusops/internal/pkg/docker"
+	projectconfig "github.com/kasidit-wansudon/nexusops/internal/project/config"
 )
 
 // Status constants for step and pipeline results.
 const (
-	StatusPending = "pending"
-	StatusRunning = "running"
-	StatusSuccess = "success"
-	StatusFailed  = "failed"
-	StatusSkipped = "skipped"
+	StatusPending   = "pending"
+	StatusRunning   = "running"
+	StatusSuccess   = "success"
+	StatusFailed    = "failed"
+	StatusSkipped   = "skipped"
+	StatusCancelled = "cancelled"
 )
+
+const (
+	workspace  = "/workspace"
+	gitImage   = "alpine/git:latest"
+	configFile = "nexusops.yaml"
+
+	// StepCheckout and StepImage are the names of the steps that the runner
+	// adds before and after the steps of the pipeline file.
+	StepCheckout = "checkout"
+	StepImage    = "build-image"
+
+	maxCopiedFile = 16 << 20
+)
+
+// Job describes one pipeline run.
+type Job struct {
+	ID         string            `json:"id"`
+	Project    string            `json:"project"`
+	Repository string            `json:"repository"` // clone URL; empty runs the steps in an empty workspace
+	Branch     string            `json:"branch"`
+	Commit     string            `json:"commit"` // optional, defaults to the head of the branch
+	Config     string            `json:"config"` // optional, defaults to nexusops.yaml of the repository
+	Env        map[string]string `json:"env"`
+}
 
 // StepResult captures the outcome of executing a single pipeline step.
 type StepResult struct {
+	StageName string        `json:"stage_name"`
 	StepName  string        `json:"step_name"`
 	Status    string        `json:"status"`
 	StartTime time.Time     `json:"start_time"`
 	EndTime   time.Time     `json:"end_time"`
 	ExitCode  int           `json:"exit_code"`
-	LogOutput string        `json:"log_output"`
+	Error     string        `json:"error,omitempty"`
 	Duration  time.Duration `json:"duration"`
 }
 
 // PipelineResult captures the outcome of an entire pipeline execution.
 type PipelineResult struct {
-	PipelineID string        `json:"pipeline_id"`
-	Status     string        `json:"status"`
-	Steps      []StepResult  `json:"steps"`
-	StartTime  time.Time     `json:"start_time"`
-	EndTime    time.Time     `json:"end_time"`
-	Duration   time.Duration `json:"duration"`
+	PipelineID    string        `json:"pipeline_id"`
+	Status        string        `json:"status"`
+	Error         string        `json:"error,omitempty"`
+	Commit        string        `json:"commit,omitempty"`
+	CommitMessage string        `json:"commit_message,omitempty"`
+	Config        string        `json:"config,omitempty"` // the pipeline file that was used
+	Image         string        `json:"image,omitempty"`  // the image that was built, if any
+	Steps         []StepResult  `json:"steps"`
+	StartTime     time.Time     `json:"start_time"`
+	EndTime       time.Time     `json:"end_time"`
+	Duration      time.Duration `json:"duration"`
 }
 
 // Runner orchestrates the execution of pipeline steps inside containers.
 type Runner struct {
-	dockerClient  client.APIClient
+	docker        *docker.DockerClient
 	logStreamer   *logpkg.Streamer
 	artifactStore *artifact.Store
-	pullPolicy    string
+	buildCache    *cache.Cache
 }
 
-// NewRunner creates a Runner with the provided Docker client, log streamer,
-// and artifact store.
-func NewRunner(dockerClient client.APIClient, logStreamer *logpkg.Streamer, artifactStore *artifact.Store) *Runner {
+// NewRunner creates a Runner. The cache may be nil.
+func NewRunner(dockerClient *docker.DockerClient, logStreamer *logpkg.Streamer, artifactStore *artifact.Store, buildCache *cache.Cache) *Runner {
 	return &Runner{
-		dockerClient:  dockerClient,
+		docker:        dockerClient,
 		logStreamer:   logStreamer,
 		artifactStore: artifactStore,
-		pullPolicy:    "always",
+		buildCache:    buildCache,
 	}
 }
 
-// SetPullPolicy controls when images are pulled. Valid values: "always",
-// "if-not-present", "never".
-func (r *Runner) SetPullPolicy(policy string) {
-	r.pullPolicy = policy
+// run is the state of one execution.
+type run struct {
+	*Runner
+	job      Job
+	volume   string
+	checkout string // id of the stopped checkout container, used to read files of the workspace
+	mask     *strings.Replacer
+	onStep   func(StepResult)
+
+	mu     sync.Mutex
+	result *PipelineResult
 }
 
-// ExecutePipeline runs every stage of the given pipeline in dependency order.
-// Stages within the same tier may execute concurrently; steps within a stage
-// execute in parallel when their Parallel flag is set.
-func (r *Runner) ExecutePipeline(ctx context.Context, pipelineID string, pipeline *parser.Pipeline, env map[string]string) (*PipelineResult, error) {
-	result := &PipelineResult{
-		PipelineID: pipelineID,
-		Status:     StatusRunning,
-		StartTime:  time.Now(),
-		Steps:      make([]StepResult, 0),
+// Execute runs a job from checkout to image build. onStep, which may be nil, is
+// called whenever a step starts or ends. The result is never nil; its Status
+// says how the run ended.
+func (r *Runner) Execute(ctx context.Context, job Job, onStep func(StepResult)) *PipelineResult {
+	x := &run{
+		Runner: r,
+		job:    job,
+		volume: "nexusops-run-" + job.ID,
+		mask:   maskSecrets(job.Env),
+		onStep: onStep,
+		result: &PipelineResult{
+			PipelineID: job.ID,
+			Status:     StatusRunning,
+			StartTime:  time.Now(),
+			Commit:     job.Commit,
+			Steps:      []StepResult{},
+		},
 	}
 
+	err := x.execute(ctx)
+
+	res := x.result
+	res.EndTime = time.Now()
+	res.Duration = res.EndTime.Sub(res.StartTime)
+	switch {
+	case ctx.Err() == context.Canceled:
+		res.Status = StatusCancelled
+	case err != nil:
+		res.Status = StatusFailed
+		res.Error = err.Error()
+	default:
+		res.Status = StatusSuccess
+	}
+	return res
+}
+
+func (x *run) execute(ctx context.Context) error {
+	if err := x.docker.CreateVolume(ctx, x.volume, map[string]string{"nexusops.run": x.job.ID}); err != nil {
+		return err
+	}
+	defer x.cleanup()
+
+	if x.job.Repository != "" {
+		if err := x.checkOut(ctx); err != nil {
+			return err
+		}
+	}
+	if x.job.Config == "" {
+		if x.job.Repository == "" {
+			return errors.New("the run has neither a repository nor a pipeline file")
+		}
+		data, err := x.readWorkspaceFile(ctx, configFile)
+		if err != nil {
+			return fmt.Errorf("the repository has no readable %s: %w", configFile, err)
+		}
+		x.job.Config = string(data)
+	}
+	x.result.Config = x.job.Config
+
+	pipeline, err := parser.ParsePipeline([]byte(x.job.Config))
+	if err != nil {
+		return err
+	}
+	if errs := parser.Validate(pipeline); len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	tiers, err := parser.ResolveDependencyOrder(pipeline)
 	if err != nil {
-		result.Status = StatusFailed
-		result.EndTime = time.Now()
-		result.Duration = result.EndTime.Sub(result.StartTime)
-		return result, fmt.Errorf("resolve dependency order: %w", err)
+		return err
 	}
 
-	mergedEnv := mergeEnv(nil, env)
-	pipelineFailed := false
-
+	var failure error
 	for _, tier := range tiers {
-		if pipelineFailed {
+		if failure != nil {
 			for _, stage := range tier {
-				for _, step := range stage.Steps {
-					result.Steps = append(result.Steps, StepResult{
-						StepName: step.Name,
-						Status:   StatusSkipped,
-					})
-				}
+				x.skip(stage.Name, stage.Steps)
 			}
 			continue
 		}
-
-		tierResults, tierErr := r.executeTier(ctx, pipelineID, tier, mergedEnv)
-		result.Steps = append(result.Steps, tierResults...)
-
-		if tierErr != nil {
-			pipelineFailed = true
-		}
+		failure = x.runTier(ctx, tier)
+	}
+	if failure != nil {
+		return failure
 	}
 
-	result.EndTime = time.Now()
-	result.Duration = result.EndTime.Sub(result.StartTime)
-
-	if pipelineFailed {
-		result.Status = StatusFailed
-	} else {
-		result.Status = StatusSuccess
+	cfg, err := projectconfig.Parse([]byte(x.job.Config))
+	if err != nil {
+		return err
 	}
-
-	return result, nil
+	if cfg.Build.Enabled && x.checkout != "" {
+		return x.buildImage(ctx, cfg.Build)
+	}
+	return nil
 }
 
-// executeTier runs all stages in a tier. Stages within a tier are independent
-// and are executed sequentially here (parallelism could be added if needed).
-func (r *Runner) executeTier(ctx context.Context, pipelineID string, stages []parser.Stage, env map[string]string) ([]StepResult, error) {
-	var allResults []StepResult
-	var tierError error
+func (x *run) cleanup() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if x.checkout != "" {
+		_ = x.docker.RemoveContainer(ctx, x.checkout, true)
+	}
+	_ = x.docker.RemoveVolume(ctx, x.volume)
+}
 
-	for _, stage := range stages {
-		stageResults, err := r.executeStage(ctx, pipelineID, stage, env)
-		allResults = append(allResults, stageResults...)
+// checkOut clones the repository into the workspace. The container is kept
+// until the end of the run, because files are read through it.
+func (x *run) checkOut(ctx context.Context) error {
+	return x.track("", StepCheckout, func(res *StepResult) error {
+		script := `git clone --quiet --depth 50 ${GIT_BRANCH:+--branch "$GIT_BRANCH"} -- "$GIT_URL" /workspace
+git config --global --add safe.directory /workspace
+cd /workspace
+if [ -n "$GIT_COMMIT" ]; then
+  git cat-file -e "$GIT_COMMIT^{commit}" 2>/dev/null || git fetch --quiet --depth 1 origin "$GIT_COMMIT"
+  git checkout --quiet "$GIT_COMMIT"
+fi
+git log -1 --format='%H%n%s' > /workspace/.git/nexusops-head
+git log -1 --format='checked out %h %s'`
+		id, code, err := x.container(ctx, StepCheckout, docker.ContainerConfig{
+			Image: gitImage,
+			Cmd:   []string{script},
+			Env: map[string]string{
+				"GIT_URL":             x.job.Repository,
+				"GIT_BRANCH":          x.job.Branch,
+				"GIT_COMMIT":          x.job.Commit,
+				"GIT_TERMINAL_PROMPT": "0",
+			},
+		}, nil)
+		x.checkout = id
 		if err != nil {
-			tierError = err
+			return err
 		}
-	}
-	return allResults, tierError
+		if res.ExitCode = code; code != 0 {
+			return fmt.Errorf("cloning %s failed", x.job.Repository)
+		}
+		if head, err := x.readWorkspaceFile(ctx, ".git/nexusops-head"); err == nil {
+			commit, message, _ := strings.Cut(strings.TrimSpace(string(head)), "\n")
+			x.result.Commit, x.result.CommitMessage = commit, message
+			x.job.Commit = commit
+		}
+		return nil
+	})
 }
 
-// executeStage runs all steps in a stage. When steps have Parallel set they
-// are launched concurrently; non-parallel steps run sequentially.
-func (r *Runner) executeStage(ctx context.Context, pipelineID string, stage parser.Stage, env map[string]string) ([]StepResult, error) {
-	var parallelSteps []parser.Step
-	var sequentialSteps []parser.Step
+// runTier runs independent stages at the same time and returns the first error.
+func (x *run) runTier(ctx context.Context, stages []parser.Stage) error {
+	errs := make([]error, len(stages))
+	var wg sync.WaitGroup
+	for i, stage := range stages {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = x.runStage(ctx, stage)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
+// runStage runs the steps marked parallel at the same time, then the other
+// steps one after the other. The first failure skips the rest.
+func (x *run) runStage(ctx context.Context, stage parser.Stage) error {
+	var parallel, sequential []parser.Step
 	for _, step := range stage.Steps {
 		if step.Parallel {
-			parallelSteps = append(parallelSteps, step)
+			parallel = append(parallel, step)
 		} else {
-			sequentialSteps = append(sequentialSteps, step)
+			sequential = append(sequential, step)
 		}
 	}
 
-	results := make([]StepResult, 0, len(stage.Steps))
-	stageFailed := false
-
-	// Execute parallel steps concurrently.
-	if len(parallelSteps) > 0 {
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		wg.Add(len(parallelSteps))
-
-		for _, step := range parallelSteps {
-			go func(s parser.Step) {
-				defer wg.Done()
-				res, err := r.executeStep(ctx, pipelineID, s, env)
-				mu.Lock()
-				defer mu.Unlock()
-				results = append(results, *res)
-				if err != nil && !s.AllowFailure {
-					stageFailed = true
-				}
-			}(step)
-		}
-		wg.Wait()
+	errs := make([]error, len(parallel))
+	var wg sync.WaitGroup
+	for i, step := range parallel {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = x.runStep(ctx, stage.Name, step)
+		}()
 	}
+	wg.Wait()
+	failure := errors.Join(errs...)
 
-	// Execute sequential steps one at a time.
-	for _, step := range sequentialSteps {
-		if stageFailed {
-			results = append(results, StepResult{
-				StepName: step.Name,
-				Status:   StatusSkipped,
-			})
-			continue
+	for i, step := range sequential {
+		if failure != nil {
+			x.skip(stage.Name, sequential[i:])
+			break
 		}
-
-		res, err := r.executeStep(ctx, pipelineID, step, env)
-		results = append(results, *res)
-		if err != nil && !step.AllowFailure {
-			stageFailed = true
-		}
+		failure = x.runStep(ctx, stage.Name, step)
 	}
-
-	if stageFailed {
-		return results, fmt.Errorf("stage %q failed", stage.Name)
-	}
-	return results, nil
+	return failure
 }
 
-// executeStep runs a single step inside a Docker container. It pulls the
-// image, creates a container, injects commands as a shell script, streams
-// logs, waits for completion, and collects artifacts.
-func (r *Runner) executeStep(ctx context.Context, pipelineID string, step parser.Step, env map[string]string) (*StepResult, error) {
-	result := &StepResult{
-		StepName:  step.Name,
-		Status:    StatusRunning,
-		StartTime: time.Now(),
+// runStep runs one step, again if it fails and has retries left. A failure of a
+// step with allow_failure is recorded but not returned.
+func (x *run) runStep(ctx context.Context, stage string, step parser.Step) error {
+	err := x.track(stage, step.Name, func(res *StepResult) error {
+		var err error
+		for attempt := 0; attempt <= step.Retry; attempt++ {
+			if attempt > 0 {
+				x.log(step.Name, logpkg.StreamStderr, fmt.Sprintf("retry %d of %d", attempt, step.Retry))
+			}
+			if err = x.attempt(ctx, step, res); err == nil || ctx.Err() != nil {
+				break
+			}
+		}
+		return err
+	})
+	if err != nil && step.AllowFailure && ctx.Err() == nil {
+		return nil
 	}
+	return err
+}
 
-	// Apply step-level timeout.
+func (x *run) attempt(ctx context.Context, step parser.Step, res *StepResult) error {
 	stepCtx := ctx
-	var cancel context.CancelFunc
 	if step.Timeout > 0 {
+		var cancel context.CancelFunc
 		stepCtx, cancel = context.WithTimeout(ctx, step.Timeout)
 		defer cancel()
 	}
 
-	// Pull the image.
-	if err := r.pullImage(stepCtx, step.Image); err != nil {
-		result.Status = StatusFailed
-		result.EndTime = time.Now()
-		result.Duration = result.EndTime.Sub(result.StartTime)
-		result.LogOutput = fmt.Sprintf("failed to pull image %s: %v", step.Image, err)
-		return result, err
-	}
-
-	// Build environment variables list.
-	stepEnv := mergeEnv(env, step.Env)
-	envList := make([]string, 0, len(stepEnv))
-	for k, v := range stepEnv {
-		envList = append(envList, fmt.Sprintf("%s=%s", k, v))
-	}
-
-	// Build the shell script from commands.
-	script := buildScript(step.Commands)
-
-	// Create the container.
-	containerCfg := &container.Config{
-		Image: step.Image,
-		Cmd:   []string{"/bin/sh", "-e", "-c", script},
-		Env:   envList,
-	}
-
-	hostCfg := &container.HostConfig{}
-
-	resp, err := r.dockerClient.ContainerCreate(stepCtx, containerCfg, hostCfg, nil, nil, "")
+	network, stop, err := x.startServices(stepCtx, step)
+	defer stop()
 	if err != nil {
-		result.Status = StatusFailed
-		result.EndTime = time.Now()
-		result.Duration = result.EndTime.Sub(result.StartTime)
-		result.LogOutput = fmt.Sprintf("failed to create container: %v", err)
-		return result, err
-	}
-	containerID := resp.ID
-
-	// Ensure cleanup.
-	defer func() {
-		removeCtx, removeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer removeCancel()
-		_ = r.dockerClient.ContainerRemove(removeCtx, containerID, container.RemoveOptions{Force: true})
-	}()
-
-	// Start the container.
-	if err := r.dockerClient.ContainerStart(stepCtx, containerID, container.StartOptions{}); err != nil {
-		result.Status = StatusFailed
-		result.EndTime = time.Now()
-		result.Duration = result.EndTime.Sub(result.StartTime)
-		result.LogOutput = fmt.Sprintf("failed to start container: %v", err)
-		return result, err
+		return err
 	}
 
-	// Stream logs.
-	logOutput, logErr := r.streamContainerLogs(stepCtx, pipelineID, step.Name, containerID)
-
-	// Wait for the container to exit.
-	statusCh, errCh := r.dockerClient.ContainerWait(stepCtx, containerID, container.WaitConditionNotRunning)
-
-	select {
-	case err := <-errCh:
-		if err != nil {
-			result.Status = StatusFailed
-			result.EndTime = time.Now()
-			result.Duration = result.EndTime.Sub(result.StartTime)
-			result.LogOutput = logOutput
-			return result, fmt.Errorf("error waiting for container: %w", err)
+	env := map[string]string{
+		"CI":                  "true",
+		"NEXUSOPS_PROJECT":    x.job.Project,
+		"NEXUSOPS_RUN_ID":     x.job.ID,
+		"NEXUSOPS_BRANCH":     x.job.Branch,
+		"NEXUSOPS_COMMIT_SHA": x.job.Commit,
+	}
+	for _, m := range []map[string]string{x.job.Env, step.Env} {
+		for k, v := range m {
+			env[k] = v
 		}
-	case status := <-statusCh:
-		result.ExitCode = int(status.StatusCode)
-	case <-stepCtx.Done():
-		// Timeout — kill the container.
-		killCtx, killCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer killCancel()
-		_ = r.dockerClient.ContainerKill(killCtx, containerID, "SIGKILL")
-		result.Status = StatusFailed
-		result.EndTime = time.Now()
-		result.Duration = result.EndTime.Sub(result.StartTime)
-		result.LogOutput = logOutput + "\n[TIMEOUT] step exceeded allowed duration"
-		return result, fmt.Errorf("step %q timed out", step.Name)
 	}
 
-	result.EndTime = time.Now()
-	result.Duration = result.EndTime.Sub(result.StartTime)
-	result.LogOutput = logOutput
-
-	if logErr != nil {
-		result.LogOutput += fmt.Sprintf("\n[WARNING] log stream error: %v", logErr)
+	cacheKey := ""
+	if step.Cache != nil && x.buildCache != nil {
+		cacheKey = x.cacheKey(stepCtx, step.Cache.Key)
 	}
 
-	if result.ExitCode != 0 {
-		result.Status = StatusFailed
-		if step.AllowFailure {
-			return result, nil
+	id, code, err := x.container(stepCtx, step.Name, docker.ContainerConfig{
+		Image:   step.Image,
+		Cmd:     []string{strings.Join(step.Commands, "\n")},
+		Env:     env,
+		Network: network,
+	}, func(id string) {
+		if cacheKey != "" {
+			x.restoreCache(stepCtx, id, step, cacheKey)
 		}
-		return result, fmt.Errorf("step %q exited with code %d", step.Name, result.ExitCode)
+	})
+	if id != "" {
+		defer x.remove(id)
+	}
+	if errors.Is(stepCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("step %q took longer than %s", step.Name, step.Timeout)
+	}
+	if err != nil {
+		return err
+	}
+	if res.ExitCode = code; code != 0 {
+		return fmt.Errorf("step %q exited with code %d", step.Name, code)
 	}
 
-	result.Status = StatusSuccess
-
-	// Collect artifacts if configured.
-	if step.Artifacts != nil && r.artifactStore != nil {
+	if step.Artifacts != nil && x.artifactStore != nil {
 		for _, p := range step.Artifacts.Paths {
-			_, _ = r.artifactStore.Save(pipelineID, step.Name, p)
+			if err := x.saveArtifact(ctx, id, step.Name, p); err != nil {
+				return err
+			}
 		}
 	}
-
-	return result, nil
-}
-
-// pullImage pulls a container image from a registry.
-func (r *Runner) pullImage(ctx context.Context, imageName string) error {
-	if r.pullPolicy == "never" {
-		return nil
+	if cacheKey != "" {
+		x.saveCache(ctx, id, step, cacheKey)
 	}
-
-	reader, err := r.dockerClient.ImagePull(ctx, imageName, types.ImagePullOptions{})
-	if err != nil {
-		return fmt.Errorf("pull image %s: %w", imageName, err)
-	}
-	defer reader.Close()
-
-	// Drain the pull output so the operation completes.
-	_, _ = io.Copy(io.Discard, reader)
 	return nil
 }
 
-// streamContainerLogs attaches to container logs and streams them through
-// the log streamer. Returns the collected log output.
-func (r *Runner) streamContainerLogs(ctx context.Context, pipelineID, stepName, containerID string) (string, error) {
-	logsReader, err := r.dockerClient.ContainerLogs(ctx, containerID, container.LogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-		Follow:     true,
-		Timestamps: false,
-	})
+// container pulls the image, runs the script in cfg.Cmd to its end and returns
+// the exit code. prepare is called between creation and start. The container is
+// left behind so that files can be copied out of it; the caller removes it. The
+// id is empty when no container was created.
+func (x *run) container(ctx context.Context, step string, cfg docker.ContainerConfig, prepare func(id string)) (string, int, error) {
+	if err := x.docker.EnsureImage(ctx, cfg.Image); err != nil {
+		return "", 0, err
+	}
+	cfg.Entrypoint = []string{"/bin/sh", "-e", "-c"}
+	cfg.WorkDir = workspace
+	cfg.VolumeMounts = map[string]string{x.volume: workspace}
+	cfg.Labels = map[string]string{"nexusops.run": x.job.ID}
+	id, err := x.docker.CreateContainer(ctx, cfg)
 	if err != nil {
-		return "", fmt.Errorf("attach logs: %w", err)
+		return "", 0, err
 	}
-	defer logsReader.Close()
+	if prepare != nil {
+		prepare(id)
+	}
+	if err := x.docker.StartContainer(ctx, id); err != nil {
+		return id, 0, err
+	}
 
-	var buf bytes.Buffer
-	tee := io.TeeReader(logsReader, &buf)
+	stdout, stderr := x.lineWriter(step, logpkg.StreamStdout), x.lineWriter(step, logpkg.StreamStderr)
+	logErr := x.docker.FollowLogs(ctx, id, "", stdout, stderr)
+	stdout.Close()
+	stderr.Close()
+	if logErr != nil && ctx.Err() == nil {
+		x.log(step, logpkg.StreamStderr, "the output of this step is incomplete: "+logErr.Error())
+	}
 
-	if r.logStreamer != nil {
-		r.logStreamer.StreamFromReader(pipelineID, stepName, tee, "stdout")
+	code, err := x.docker.WaitForContainer(ctx, id)
+	if ctx.Err() != nil {
+		killCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = x.docker.KillContainer(killCtx, id)
+		return id, 0, ctx.Err()
+	}
+	return id, int(code), err
+}
+
+func (x *run) remove(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = x.docker.RemoveContainer(ctx, id, true)
+}
+
+// startServices starts the sidecar containers of a step in a network of their
+// own, where the step reaches them by name. stop is never nil.
+func (x *run) startServices(ctx context.Context, step parser.Step) (network string, stop func(), err error) {
+	if len(step.Services) == 0 {
+		return "", func() {}, nil
+	}
+	sum := sha256.Sum256([]byte(step.Name))
+	network = x.volume + "-" + hex.EncodeToString(sum[:4])
+	var ids []string
+	stop = func() {
+		for _, id := range ids {
+			x.remove(id)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = x.docker.RemoveNetwork(ctx, network)
+	}
+	if err := x.docker.EnsureNetwork(ctx, network); err != nil {
+		return "", stop, err
+	}
+	for _, svc := range step.Services {
+		if err := x.docker.EnsureImage(ctx, svc.Image); err != nil {
+			return "", stop, fmt.Errorf("service %q: %w", svc.Name, err)
+		}
+		id, err := x.docker.CreateContainer(ctx, docker.ContainerConfig{
+			Image: svc.Image, Env: svc.Env, Network: network, Aliases: []string{svc.Name},
+			Labels: map[string]string{"nexusops.run": x.job.ID},
+		})
+		if err != nil {
+			return "", stop, fmt.Errorf("service %q: %w", svc.Name, err)
+		}
+		ids = append(ids, id)
+		if err := x.docker.StartContainer(ctx, id); err != nil {
+			return "", stop, fmt.Errorf("service %q: %w", svc.Name, err)
+		}
+	}
+	return network, stop, nil
+}
+
+// buildImage builds the Dockerfile of the repository.
+func (x *run) buildImage(ctx context.Context, build projectconfig.BuildConfig) error {
+	return x.track("", StepImage, func(*StepResult) error {
+		buildContext, err := x.docker.CopyFrom(ctx, x.checkout, path.Join(workspace, path.Clean("/"+build.Context))+"/.")
+		if err != nil {
+			return err
+		}
+		defer buildContext.Close()
+
+		tag := x.job.ID
+		if len(x.job.Commit) >= 12 {
+			tag = x.job.Commit[:12]
+		}
+		image := ImageName(x.job.Project) + ":" + tag
+		err = x.docker.BuildImageFrom(ctx, buildContext, docker.BuildConfig{
+			Dockerfile: build.Dockerfile,
+			Tags:       []string{image},
+		}, func(line string) { x.log(StepImage, logpkg.StreamStdout, line) })
+		if err != nil {
+			return err
+		}
+		x.result.Image = image
+		x.log(StepImage, logpkg.StreamStdout, "built "+image)
+		return nil
+	})
+}
+
+// ImageName is the name, without tag, of the images built for a project.
+func ImageName(project string) string {
+	return "nexusops/" + project
+}
+
+// track records the start and the end of a step.
+func (x *run) track(stage, name string, work func(*StepResult) error) error {
+	res := StepResult{StageName: stage, StepName: name, Status: StatusRunning, StartTime: time.Now()}
+	x.mu.Lock()
+	index := len(x.result.Steps)
+	x.result.Steps = append(x.result.Steps, res)
+	x.mu.Unlock()
+	x.report(res)
+
+	err := work(&res)
+
+	res.EndTime = time.Now()
+	res.Duration = res.EndTime.Sub(res.StartTime)
+	res.Status = StatusSuccess
+	if err != nil {
+		res.Status = StatusFailed
+		if errors.Is(err, context.Canceled) {
+			res.Status = StatusCancelled
+		}
+		res.Error = err.Error()
+		x.log(name, logpkg.StreamStderr, res.Error)
+	}
+	x.mu.Lock()
+	x.result.Steps[index] = res
+	x.mu.Unlock()
+	x.report(res)
+	return err
+}
+
+func (x *run) skip(stage string, steps []parser.Step) {
+	for _, step := range steps {
+		res := StepResult{StageName: stage, StepName: step.Name, Status: StatusSkipped}
+		x.mu.Lock()
+		x.result.Steps = append(x.result.Steps, res)
+		x.mu.Unlock()
+		x.report(res)
+	}
+}
+
+func (x *run) report(res StepResult) {
+	if x.onStep != nil {
+		x.onStep(res)
+	}
+}
+
+func (x *run) log(step, stream, line string) {
+	if x.logStreamer != nil {
+		x.logStreamer.Write(&logpkg.LogEntry{
+			PipelineID: x.job.ID, StepName: step, Stream: stream, Line: x.mask.Replace(line),
+		})
+	}
+}
+
+// lineWriter returns a writer that turns output into log lines.
+func (x *run) lineWriter(step, stream string) *lineWriter {
+	pr, pw := io.Pipe()
+	w := &lineWriter{PipeWriter: pw, done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		reader := bufio.NewReaderSize(pr, 64*1024)
+		for {
+			line, err := reader.ReadString('\n')
+			if line = strings.TrimRight(line, "\r\n"); line != "" || err == nil {
+				x.log(step, stream, line)
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return w
+}
+
+type lineWriter struct {
+	*io.PipeWriter
+	done chan struct{}
+}
+
+func (w *lineWriter) Close() error {
+	err := w.PipeWriter.Close()
+	<-w.done
+	return err
+}
+
+// maskSecrets hides the values of the project's variables in the log. Short
+// values are left alone, they would hide ordinary words.
+func maskSecrets(env map[string]string) *strings.Replacer {
+	var pairs []string
+	for _, v := range env {
+		if len(v) >= 6 {
+			pairs = append(pairs, v, "***")
+		}
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+// readWorkspaceFile reads one file of the checked-out repository.
+func (x *run) readWorkspaceFile(ctx context.Context, name string) ([]byte, error) {
+	if x.checkout == "" {
+		return nil, errors.New("no repository")
+	}
+	rc, err := x.docker.CopyFrom(ctx, x.checkout, path.Join(workspace, path.Clean("/"+name)))
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	tr := tar.NewReader(rc)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			return io.ReadAll(io.LimitReader(tr, maxCopiedFile))
+		}
+	}
+}
+
+var checksumPattern = regexp.MustCompile(`\$\{CHECKSUM:([^}]+)\}`)
+
+// cacheKey fills in the variables of a cache key. The project is always part of
+// the key, so projects never see each other's caches.
+func (x *run) cacheKey(ctx context.Context, key string) string {
+	key = checksumPattern.ReplaceAllStringFunc(key, func(m string) string {
+		data, err := x.readWorkspaceFile(ctx, checksumPattern.FindStringSubmatch(m)[1])
+		if err != nil {
+			return "none"
+		}
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:])
+	})
+	key = strings.NewReplacer("${BRANCH}", x.job.Branch, "${COMMIT}", x.job.Commit).Replace(key)
+	return x.job.Project + "/" + key
+}
+
+// absolute resolves a path of the pipeline file against the workspace.
+func absolute(p string) string {
+	if path.IsAbs(p) {
+		return path.Clean(p)
+	}
+	return path.Join(workspace, p)
+}
+
+func (x *run) restoreCache(ctx context.Context, id string, step parser.Step, key string) {
+	for _, p := range step.Cache.Paths {
+		archive, err := x.buildCache.OpenArchive(cache.GenerateKey(key, p))
+		if err != nil || archive == nil {
+			continue
+		}
+		err = x.copyInto(ctx, id, absolute(p), archive)
+		archive.Close()
+		if err != nil {
+			x.log(step.Name, logpkg.StreamStderr, "cache not used: "+err.Error())
+		} else {
+			x.log(step.Name, logpkg.StreamStdout, "cache restored: "+p)
+		}
+	}
+}
+
+// copyInto unpacks an archive whose top entry is the base name of target. The
+// names inside are extended to the full path below dir, so that missing parents
+// are created. Files for the workspace are unpacked there, because it is a
+// volume; everything else is unpacked from the root.
+func (x *run) copyInto(ctx context.Context, id, target string, archive io.Reader) error {
+	dir := "/"
+	if strings.HasPrefix(target, workspace+"/") {
+		dir = workspace
+	}
+	parent := strings.Trim(strings.TrimPrefix(path.Dir(target), dir), "/")
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	go func() {
+		tr, tw := tar.NewReader(archive), tar.NewWriter(pw)
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				pw.CloseWithError(tw.Close())
+				return
+			}
+			if err == nil {
+				h.Name = path.Join(parent, h.Name)
+				if h.Typeflag == tar.TypeDir {
+					h.Name += "/"
+				}
+				if h.Typeflag == tar.TypeLink {
+					h.Linkname = path.Join(parent, h.Linkname)
+				}
+				if err = tw.WriteHeader(h); err == nil {
+					_, err = io.Copy(tw, tr)
+				}
+			}
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+		}
+	}()
+	return x.docker.CopyTo(ctx, id, dir, pr)
+}
+
+func (x *run) saveCache(ctx context.Context, id string, step parser.Step, key string) {
+	for _, p := range step.Cache.Paths {
+		archive, err := x.docker.CopyFrom(ctx, id, absolute(p))
+		if err == nil {
+			err = x.buildCache.SaveArchive(cache.GenerateKey(key, p), []string{p}, archive)
+			archive.Close()
+		}
+		if err != nil {
+			x.log(step.Name, logpkg.StreamStderr, "cache not saved: "+err.Error())
+		}
+	}
+}
+
+// saveArtifact stores a file as it is and a directory as a tar archive.
+func (x *run) saveArtifact(ctx context.Context, id, step, p string) error {
+	rc, err := x.docker.CopyFrom(ctx, id, absolute(p))
+	if err != nil {
+		return fmt.Errorf("artifact %s: %w", p, err)
+	}
+	defer rc.Close()
+
+	var seen bytes.Buffer
+	tr := tar.NewReader(io.TeeReader(rc, &seen))
+	first, err := tr.Next()
+	if err != nil {
+		return fmt.Errorf("artifact %s: %w", p, err)
+	}
+	name := path.Base(absolute(p))
+	if first.Typeflag == tar.TypeReg {
+		_, err = x.artifactStore.SaveReader(x.job.ID, step, name, tr)
 	} else {
-		_, _ = io.Copy(io.Discard, tee)
+		_, err = x.artifactStore.SaveReader(x.job.ID, step, name+".tar", io.MultiReader(&seen, rc))
 	}
-
-	return buf.String(), nil
-}
-
-// buildScript joins a slice of commands into a single shell script string
-// separated by newlines so that the -e flag causes the script to abort on
-// the first failing command.
-func buildScript(commands []string) string {
-	return strings.Join(commands, "\n")
-}
-
-// mergeEnv creates a new map from base overlaid with overrides.
-func mergeEnv(base, overrides map[string]string) map[string]string {
-	merged := make(map[string]string)
-	for k, v := range base {
-		merged[k] = v
+	if err != nil {
+		return fmt.Errorf("artifact %s: %w", p, err)
 	}
-	for k, v := range overrides {
-		merged[k] = v
-	}
-	return merged
+	x.log(step, logpkg.StreamStdout, "artifact saved: "+p)
+	return nil
 }

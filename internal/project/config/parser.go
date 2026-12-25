@@ -7,23 +7,24 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kasidit-wansudon/nexusops/internal/pipeline/parser"
 	"gopkg.in/yaml.v3"
 )
 
 var (
-	ErrEmptyConfig       = errors.New("config: empty configuration data")
-	ErrMissingName       = errors.New("config: project name is required")
-	ErrMissingVersion    = errors.New("config: version is required")
-	ErrInvalidStrategy   = errors.New("config: invalid deployment strategy")
-	ErrInvalidProvider   = errors.New("config: invalid deployment provider")
-	ErrInvalidReplicas   = errors.New("config: replicas must be greater than zero")
-	ErrInvalidPort       = errors.New("config: port must be between 1 and 65535")
-	ErrInvalidRetries    = errors.New("config: health check retries must be greater than zero")
-	ErrMissingStageName  = errors.New("config: stage name is required")
-	ErrMissingStepName   = errors.New("config: pipeline step name is required")
-	ErrMissingStepImage  = errors.New("config: pipeline step image is required")
+	ErrEmptyConfig        = errors.New("config: empty configuration data")
+	ErrMissingName        = errors.New("config: project name is required")
+	ErrMissingVersion     = errors.New("config: version is required")
+	ErrInvalidStrategy    = errors.New("config: invalid deployment strategy")
+	ErrInvalidProvider    = errors.New("config: invalid deployment provider")
+	ErrInvalidReplicas    = errors.New("config: replicas must be greater than zero")
+	ErrInvalidPort        = errors.New("config: port must be between 1 and 65535")
+	ErrInvalidRetries     = errors.New("config: health check retries must be greater than zero")
+	ErrMissingStageName   = errors.New("config: stage name is required")
+	ErrMissingStepName    = errors.New("config: pipeline step name is required")
+	ErrMissingStepImage   = errors.New("config: pipeline step image is required")
 	ErrCircularDependency = errors.New("config: circular dependency detected in pipeline steps")
-	ErrInvalidTimeout    = errors.New("config: invalid timeout duration")
+	ErrInvalidTimeout     = errors.New("config: invalid timeout duration")
 )
 
 var validStrategies = map[string]bool{
@@ -53,6 +54,9 @@ type BuildConfig struct {
 	Dockerfile string      `yaml:"dockerfile"`
 	Context    string      `yaml:"context"`
 	Cache      []string    `yaml:"cache"`
+	// Enabled is true when the file has a build section: only then does a
+	// pipeline run build an image.
+	Enabled bool `yaml:"-"`
 }
 
 // BuildStep represents a single build step command.
@@ -64,6 +68,7 @@ type BuildStep struct {
 // DeployConfig holds deployment settings.
 type DeployConfig struct {
 	Provider    string            `yaml:"provider"`
+	OnSuccess   string            `yaml:"on_success"` // environment a successful pipeline run deploys to
 	Strategy    string            `yaml:"strategy"`
 	Replicas    int               `yaml:"replicas"`
 	Port        int               `yaml:"port"`
@@ -99,15 +104,15 @@ type Stage struct {
 
 // PipelineStep represents an individual step within a pipeline stage.
 type PipelineStep struct {
-	Name         string            `yaml:"name"`
-	Image        string            `yaml:"image"`
-	Commands     []string          `yaml:"commands"`
-	Env          map[string]string `yaml:"env"`
-	Cache        []string          `yaml:"cache"`
-	Artifacts    []string          `yaml:"artifacts"`
-	DependsOn    []string          `yaml:"depends_on"`
-	Timeout      string            `yaml:"timeout"`
-	AllowFailure bool              `yaml:"allow_failure"`
+	Name         string                 `yaml:"name"`
+	Image        string                 `yaml:"image"`
+	Commands     []string               `yaml:"commands"`
+	Env          map[string]string      `yaml:"env"`
+	Cache        *parser.CacheConfig    `yaml:"cache"`
+	Artifacts    *parser.ArtifactConfig `yaml:"artifacts"`
+	DependsOn    []string               `yaml:"depends_on"`
+	Timeout      string                 `yaml:"timeout"`
+	AllowFailure bool                   `yaml:"allow_failure"`
 }
 
 // Notifications configures notification channels.
@@ -137,6 +142,11 @@ func Parse(data []byte) (*NexusOpsConfig, error) {
 	config := &NexusOpsConfig{}
 	if err := yaml.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("config: failed to parse YAML: %w", err)
+	}
+
+	var sections map[string]yaml.Node
+	if err := yaml.Unmarshal(data, &sections); err == nil {
+		_, config.Build.Enabled = sections["build"]
 	}
 
 	// Apply defaults
@@ -271,8 +281,12 @@ func validatePipeline(pipeline *PipelineConfig) error {
 	var errs []string
 
 	// Build a global index of all step names across all stages for dependency validation
+	// A step may also depend on a whole stage.
 	allStepNames := make(map[string]bool)
 	for _, stage := range pipeline.Stages {
+		if stage.Name != "" {
+			allStepNames[stage.Name] = true
+		}
 		for _, step := range stage.Steps {
 			if step.Name != "" {
 				allStepNames[step.Name] = true
@@ -303,7 +317,7 @@ func validatePipeline(pipeline *PipelineConfig) error {
 			// Validate dependencies exist
 			for _, dep := range step.DependsOn {
 				if !allStepNames[dep] {
-					errs = append(errs, fmt.Sprintf("config: step %q depends on unknown step %q", step.Name, dep))
+					errs = append(errs, fmt.Sprintf("config: step %q depends on unknown step or stage %q", step.Name, dep))
 				}
 			}
 		}

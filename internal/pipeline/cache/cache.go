@@ -80,6 +80,83 @@ func NewCache(basePath string, maxSize int64) (*Cache, error) {
 	return c, nil
 }
 
+// SaveArchive stores an existing tar stream under the given key, replacing what
+// was there.
+func (c *Cache) SaveArchive(key string, paths []string, archive io.Reader) error {
+	tmp, err := os.CreateTemp(filepath.Join(c.basePath, "data"), "incoming-*")
+	if err != nil {
+		return fmt.Errorf("create cache archive: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+
+	gw := gzip.NewWriter(tmp)
+	if _, err := io.Copy(gw, archive); err != nil {
+		return fmt.Errorf("write cache archive: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return fmt.Errorf("write cache archive: %w", err)
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		return fmt.Errorf("stat cache archive: %w", err)
+	}
+	if info.Size() > c.maxSize {
+		return fmt.Errorf("cache entry of %d bytes is larger than the whole cache (%d)", info.Size(), c.maxSize)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, key)
+	c.evictLocked(info.Size())
+	if err := os.Rename(tmp.Name(), c.archivePath(key)); err != nil {
+		return fmt.Errorf("store cache archive: %w", err)
+	}
+	now := time.Now()
+	entry := &CacheEntry{Key: key, Paths: paths, Size: info.Size(), CreatedAt: now, LastUsedAt: now}
+	c.entries[key] = entry
+	return c.saveMetaLocked(entry)
+}
+
+// OpenArchive returns the tar stream stored under key, or nil when there is none.
+func (c *Cache) OpenArchive(key string) (io.ReadCloser, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, exists := c.entries[key]
+	if !exists {
+		c.misses++
+		return nil, nil
+	}
+	f, err := os.Open(c.archivePath(key))
+	if err != nil {
+		delete(c.entries, key)
+		c.misses++
+		return nil, nil
+	}
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		f.Close()
+		c.misses++
+		return nil, fmt.Errorf("open cache archive: %w", err)
+	}
+	entry.LastUsedAt = time.Now()
+	entry.HitCount++
+	c.hits++
+	_ = c.saveMetaLocked(entry)
+	return &archiveReader{Reader: gr, file: f}, nil
+}
+
+type archiveReader struct {
+	*gzip.Reader
+	file *os.File
+}
+
+func (a *archiveReader) Close() error {
+	_ = a.Reader.Close()
+	return a.file.Close()
+}
+
 // Save stores the given file paths under the specified cache key as a
 // compressed tar archive. If saving the entry would exceed maxSize, LRU
 // eviction is performed first.
@@ -323,15 +400,21 @@ func (c *Cache) evictLocked(sizeNeeded int64) {
 	}
 }
 
+// safeName maps a key to a file name. Two different keys never share a name.
+func safeName(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:16])
+}
+
 // archivePath returns the filesystem path for a cache archive.
 func (c *Cache) archivePath(key string) string {
-	safeKey := hex.EncodeToString(sha256.New().Sum([]byte(key)))[:32]
+	safeKey := safeName(key)
 	return filepath.Join(c.basePath, "data", safeKey+".tar.gz")
 }
 
 // metaPath returns the filesystem path for a cache entry's metadata file.
 func (c *Cache) metaPath(key string) string {
-	safeKey := hex.EncodeToString(sha256.New().Sum([]byte(key)))[:32]
+	safeKey := safeName(key)
 	return filepath.Join(c.basePath, "meta", safeKey+".json")
 }
 

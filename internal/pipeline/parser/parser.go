@@ -39,8 +39,10 @@ type Step struct {
 	Cache        *CacheConfig      `yaml:"cache,omitempty"`
 	Artifacts    *ArtifactConfig   `yaml:"artifacts,omitempty"`
 	Timeout      time.Duration     `yaml:"timeout"`
-	AllowFailure bool             `yaml:"allow_failure"`
-	Parallel     bool             `yaml:"parallel"`
+	AllowFailure bool              `yaml:"allow_failure"`
+	Parallel     bool              `yaml:"parallel"`
+	Retry        int               `yaml:"retry"`
+	DependsOn    []string          `yaml:"depends_on"`
 	Services     []Service         `yaml:"services"`
 }
 
@@ -72,20 +74,55 @@ type stepTimeout struct {
 	Cache        *CacheConfig      `yaml:"cache,omitempty"`
 	Artifacts    *ArtifactConfig   `yaml:"artifacts,omitempty"`
 	Timeout      string            `yaml:"timeout"`
-	AllowFailure bool             `yaml:"allow_failure"`
-	Parallel     bool             `yaml:"parallel"`
+	AllowFailure bool              `yaml:"allow_failure"`
+	Parallel     bool              `yaml:"parallel"`
+	Retry        int               `yaml:"retry"`
+	DependsOn    []string          `yaml:"depends_on"`
 	Services     []Service         `yaml:"services"`
 }
 
-// rawPipeline mirrors Pipeline but uses stepTimeout for flexible duration parsing.
+// rawStage is a stage before its steps have been converted.
+type rawStage struct {
+	Name      string        `yaml:"name"`
+	Steps     []stepTimeout `yaml:"steps"`
+	DependsOn []string      `yaml:"depends_on"`
+}
+
+// rawPipeline mirrors Pipeline but uses stepTimeout for flexible duration
+// parsing. In a nexusops.yaml the trigger and stages sit below "pipeline";
+// a file that holds only a pipeline may have them at the top level.
 type rawPipeline struct {
-	Name    string  `yaml:"name"`
-	Trigger Trigger `yaml:"trigger"`
-	Stages  []struct {
-		Name      string       `yaml:"name"`
-		Steps     []stepTimeout `yaml:"steps"`
-		DependsOn []string     `yaml:"depends_on"`
-	} `yaml:"stages"`
+	Name     string     `yaml:"name"`
+	Trigger  Trigger    `yaml:"trigger"`
+	Stages   []rawStage `yaml:"stages"`
+	Pipeline *struct {
+		Trigger Trigger    `yaml:"trigger"`
+		Stages  []rawStage `yaml:"stages"`
+	} `yaml:"pipeline"`
+}
+
+// UnmarshalYAML accepts both the full form (key and paths) and a plain list of
+// paths, for which the key is derived from the paths.
+func (c *CacheConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.SequenceNode {
+		if err := node.Decode(&c.Paths); err != nil {
+			return err
+		}
+		c.Key = strings.Join(c.Paths, ",")
+		return nil
+	}
+	type plain CacheConfig
+	return node.Decode((*plain)(c))
+}
+
+// UnmarshalYAML accepts both the full form (paths, expire_in) and a plain list
+// of paths.
+func (a *ArtifactConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.SequenceNode {
+		return node.Decode(&a.Paths)
+	}
+	type plain ArtifactConfig
+	return node.Decode((*plain)(a))
 }
 
 // ParsePipeline parses raw YAML bytes into a Pipeline struct. It handles
@@ -94,6 +131,10 @@ func ParsePipeline(data []byte) (*Pipeline, error) {
 	var raw rawPipeline
 	if err := yaml.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("yaml parse error: %w", err)
+	}
+	if raw.Pipeline != nil {
+		raw.Trigger = raw.Pipeline.Trigger
+		raw.Stages = raw.Pipeline.Stages
 	}
 
 	pipeline := &Pipeline{
@@ -129,6 +170,8 @@ func ParsePipeline(data []byte) (*Pipeline, error) {
 				Timeout:      timeout,
 				AllowFailure: rawStep.AllowFailure,
 				Parallel:     rawStep.Parallel,
+				Retry:        rawStep.Retry,
+				DependsOn:    rawStep.DependsOn,
 				Services:     rawStep.Services,
 			}
 			stage.Steps = append(stage.Steps, step)
@@ -136,7 +179,57 @@ func ParsePipeline(data []byte) (*Pipeline, error) {
 		pipeline.Stages = append(pipeline.Stages, stage)
 	}
 
+	liftStepDependencies(pipeline)
 	return pipeline, nil
+}
+
+// liftStepDependencies turns the depends_on entries of steps into dependencies
+// of their stage, because the stage is the unit that is scheduled. An entry may
+// name a stage or a step of another stage. Entries that name neither stay on
+// the step and are reported by Validate.
+func liftStepDependencies(p *Pipeline) {
+	stages := make(map[string]bool, len(p.Stages))
+	stageOfStep := make(map[string]string)
+	for _, stage := range p.Stages {
+		stages[stage.Name] = true
+		for _, step := range stage.Steps {
+			if _, seen := stageOfStep[step.Name]; !seen {
+				stageOfStep[step.Name] = stage.Name
+			}
+		}
+	}
+
+	for i := range p.Stages {
+		stage := &p.Stages[i]
+		have := make(map[string]bool)
+		for _, dep := range stage.DependsOn {
+			have[dep] = true
+		}
+		own := make(map[string]bool)
+		for j := range stage.Steps {
+			step := &stage.Steps[j]
+			var open []string
+			for _, dep := range step.DependsOn {
+				target := dep
+				if own[dep] {
+					continue // an earlier step of the same stage has already run
+				}
+				if !stages[dep] {
+					target = stageOfStep[dep]
+				}
+				if target == "" || target == stage.Name {
+					open = append(open, dep)
+					continue
+				}
+				if !have[target] {
+					have[target] = true
+					stage.DependsOn = append(stage.DependsOn, target)
+				}
+			}
+			step.DependsOn = open
+			own[step.Name] = true
+		}
+	}
 }
 
 // ParseFile reads a YAML file from disk and parses it into a Pipeline.
@@ -212,6 +305,13 @@ func Validate(p *Pipeline) []error {
 			}
 			if len(step.Commands) == 0 {
 				errs = append(errs, fmt.Errorf("step %q in stage %q requires at least one command", step.Name, s.Name))
+			}
+
+			for _, dep := range step.DependsOn {
+				errs = append(errs, fmt.Errorf("step %q depends on %q, which is neither a stage nor a step that runs before it", step.Name, dep))
+			}
+			if step.Retry < 0 {
+				errs = append(errs, fmt.Errorf("step %q: retry must not be negative", step.Name))
 			}
 
 			if step.Cache != nil {

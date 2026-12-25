@@ -48,20 +48,24 @@ func NewStore(basePath string) (*Store, error) {
 // Save copies a source file into the artifact store. It computes a SHA-256
 // checksum, records metadata, and returns the resulting Artifact.
 func (s *Store) Save(pipelineID, stepName, sourcePath string) (*Artifact, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	srcFile, err := os.Open(sourcePath)
 	if err != nil {
 		return nil, fmt.Errorf("open source file %s: %w", sourcePath, err)
 	}
 	defer srcFile.Close()
+	return s.SaveReader(pipelineID, stepName, filepath.Base(sourcePath), srcFile)
+}
 
-	srcInfo, err := srcFile.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat source file: %w", err)
+// SaveReader stores everything that can be read from src as an artifact with
+// the given file name.
+func (s *Store) SaveReader(pipelineID, stepName, name string, src io.Reader) (*Artifact, error) {
+	name = filepath.Base(name)
+	if name == "." || name == string(filepath.Separator) {
+		return nil, fmt.Errorf("artifact needs a file name")
 	}
-
+	if pipelineID != filepath.Base(pipelineID) || pipelineID == ".." {
+		return nil, fmt.Errorf("invalid pipeline id %q", pipelineID)
+	}
 	id := uuid.New().String()
 
 	// Create the artifact directory tree: basePath/data/<pipelineID>/<id>
@@ -70,7 +74,7 @@ func (s *Store) Save(pipelineID, stepName, sourcePath string) (*Artifact, error)
 		return nil, fmt.Errorf("create artifact directory: %w", err)
 	}
 
-	destPath := filepath.Join(artifactDir, filepath.Base(sourcePath))
+	destPath := filepath.Join(artifactDir, name)
 	destFile, err := os.Create(destPath)
 	if err != nil {
 		return nil, fmt.Errorf("create destination file: %w", err)
@@ -78,16 +82,12 @@ func (s *Store) Save(pipelineID, stepName, sourcePath string) (*Artifact, error)
 	defer destFile.Close()
 
 	hasher := sha256.New()
-	writer := io.MultiWriter(destFile, hasher)
-
-	written, err := io.Copy(writer, srcFile)
+	written, err := io.Copy(io.MultiWriter(destFile, hasher), src)
 	if err != nil {
 		// Clean up on failure.
 		_ = os.RemoveAll(artifactDir)
 		return nil, fmt.Errorf("copy artifact data: %w", err)
 	}
-
-	checksum := hex.EncodeToString(hasher.Sum(nil))
 
 	art := &Artifact{
 		ID:         id,
@@ -95,21 +95,17 @@ func (s *Store) Save(pipelineID, stepName, sourcePath string) (*Artifact, error)
 		StepName:   stepName,
 		Path:       destPath,
 		Size:       written,
-		Checksum:   checksum,
+		Checksum:   hex.EncodeToString(hasher.Sum(nil)),
 		CreatedAt:  time.Now(),
 		ExpiresAt:  time.Now().Add(7 * 24 * time.Hour), // default 7-day retention
 	}
 
-	if srcInfo.Size() != written {
-		_ = os.RemoveAll(artifactDir)
-		return nil, fmt.Errorf("size mismatch: expected %d, wrote %d", srcInfo.Size(), written)
-	}
-
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.saveMeta(art); err != nil {
 		_ = os.RemoveAll(artifactDir)
 		return nil, err
 	}
-
 	return art, nil
 }
 
@@ -264,6 +260,9 @@ func (s *Store) saveMeta(art *Artifact) error {
 
 // loadMeta reads artifact metadata by ID.
 func (s *Store) loadMeta(artifactID string) (*Artifact, error) {
+	if _, err := uuid.Parse(artifactID); err != nil {
+		return nil, fmt.Errorf("invalid artifact id %q", artifactID)
+	}
 	metaPath := filepath.Join(s.basePath, "meta", artifactID+".json")
 	return s.loadMetaFromFile(metaPath)
 }
