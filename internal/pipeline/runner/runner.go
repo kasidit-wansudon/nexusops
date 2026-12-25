@@ -59,7 +59,18 @@ type Job struct {
 	Commit     string            `json:"commit"` // optional, defaults to the head of the branch
 	Config     string            `json:"config"` // optional, defaults to nexusops.yaml of the repository
 	Env        map[string]string `json:"env"`
+
+	// Event is what started the run: "push", "pull_request" or "" for a person.
+	// Runs that were not started by a person only go ahead when the trigger in
+	// the pipeline file allows it. TargetBranch is the branch a pull request goes
+	// to, DefaultBranch the one that is built when the file names no branches.
+	Event         string `json:"event"`
+	TargetBranch  string `json:"target_branch"`
+	DefaultBranch string `json:"default_branch"`
 }
+
+// errNotTriggered ends a run that the pipeline file does not want.
+var errNotTriggered = errors.New("the trigger of the pipeline file does not include this event")
 
 // StepResult captures the outcome of executing a single pipeline step.
 type StepResult struct {
@@ -146,6 +157,9 @@ func (r *Runner) Execute(ctx context.Context, job Job, onStep func(StepResult)) 
 	switch {
 	case ctx.Err() == context.Canceled:
 		res.Status = StatusCancelled
+	case errors.Is(err, errNotTriggered):
+		res.Status = StatusSkipped
+		res.Error = err.Error()
 	case err != nil:
 		res.Status = StatusFailed
 		res.Error = err.Error()
@@ -185,6 +199,9 @@ func (x *run) execute(ctx context.Context) error {
 	if errs := parser.Validate(pipeline); len(errs) > 0 {
 		return errors.Join(errs...)
 	}
+	if !triggered(pipeline.Trigger, x.job) {
+		return errNotTriggered
+	}
 	tiers, err := parser.ResolveDependencyOrder(pipeline)
 	if err != nil {
 		return err
@@ -212,6 +229,35 @@ func (x *run) execute(ctx context.Context) error {
 		return x.buildImage(ctx, cfg.Build)
 	}
 	return nil
+}
+
+// triggered applies the trigger section. Without one, pushes to the default
+// branch are built and pull requests are not.
+func triggered(t parser.Trigger, job Job) bool {
+	if job.Event == "" {
+		return true
+	}
+	events, branches := t.Events, t.Branches
+	if len(events) == 0 {
+		events = []string{"push"}
+	}
+	if len(branches) == 0 {
+		branches = []string{job.DefaultBranch}
+	}
+	branch := job.Branch
+	if job.Event == "pull_request" {
+		branch = job.TargetBranch
+	}
+	for _, pattern := range branches {
+		if ok, _ := path.Match(pattern, branch); ok {
+			for _, event := range events {
+				if event == job.Event {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (x *run) cleanup() {

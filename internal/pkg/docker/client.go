@@ -131,6 +131,13 @@ func (d *DockerClient) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Negotiate agrees with the daemon on a version of the API. The client does this
+// by itself at its first request, but not safely when several requests are the
+// first at the same time.
+func (d *DockerClient) Negotiate(ctx context.Context) {
+	d.cli.NegotiateAPIVersion(ctx)
+}
+
 // Close releases the underlying Docker client resources.
 func (d *DockerClient) Close() error {
 	return d.cli.Close()

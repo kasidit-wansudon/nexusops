@@ -343,3 +343,57 @@ func containsSubstr(s, sub string) bool {
 	}
 	return false
 }
+
+func TestPipelineSectionOfAProjectFile(t *testing.T) {
+	p, err := ParsePipeline([]byte(`
+name: shop
+version: "1.0"
+build:
+  dockerfile: Dockerfile
+pipeline:
+  trigger: {branches: [main]}
+  stages:
+    - name: build
+      steps:
+        - name: compile
+          image: golang
+          commands: [go build]
+          depends_on: [test]
+          cache: [/go/pkg/mod]
+          artifacts: [server]
+    - name: test
+      steps:
+        - {name: lint, image: golang, commands: [go vet]}
+        - {name: unit, image: golang, commands: [go test], depends_on: [lint], retry: 2}
+    - name: ship
+      steps:
+        - {name: ship, image: alpine, commands: ["true"], depends_on: [compile]}
+`))
+	require.NoError(t, err)
+	assert.Empty(t, Validate(p))
+	assert.Equal(t, []string{"main"}, p.Trigger.Branches)
+	assert.Equal(t, []string{"/go/pkg/mod"}, p.Stages[0].Steps[0].Cache.Paths)
+	assert.NotEmpty(t, p.Stages[0].Steps[0].Cache.Key)
+	assert.Equal(t, 2, p.Stages[1].Steps[1].Retry)
+
+	tiers, err := ResolveDependencyOrder(p)
+	require.NoError(t, err)
+	require.Len(t, tiers, 3)
+	assert.Equal(t, "test", tiers[0][0].Name)
+	assert.Equal(t, "build", tiers[1][0].Name)
+	assert.Equal(t, "ship", tiers[2][0].Name, "a step of another stage can be named too")
+}
+
+func TestUnknownStepDependency(t *testing.T) {
+	p, err := ParsePipeline([]byte(`
+name: shop
+stages:
+  - name: test
+    steps:
+      - {name: a, image: alpine, commands: ["true"], depends_on: [nothing]}
+      - {name: b, image: alpine, commands: ["true"], depends_on: [c]}
+      - {name: c, image: alpine, commands: ["true"]}
+`))
+	require.NoError(t, err)
+	assert.Len(t, Validate(p), 2, "an unknown name, and a step that runs later")
+}

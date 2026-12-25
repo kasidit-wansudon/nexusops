@@ -16,6 +16,7 @@ import (
 	"github.com/kasidit-wansudon/nexusops/internal/pipeline/artifact"
 	"github.com/kasidit-wansudon/nexusops/internal/pipeline/cache"
 	logpkg "github.com/kasidit-wansudon/nexusops/internal/pipeline/log"
+	"github.com/kasidit-wansudon/nexusops/internal/pipeline/parser"
 	"github.com/kasidit-wansudon/nexusops/internal/pkg/docker/dockertest"
 )
 
@@ -254,4 +255,31 @@ func TestInvalidPipelineFile(t *testing.T) {
 	res := f.Execute(context.Background(), Job{ID: "run10", Project: "demo", Config: "name: demo\nstages: []\n"}, nil)
 	assert.Equal(t, StatusFailed, res.Status)
 	assert.Contains(t, res.Error, "at least one stage")
+}
+
+func TestTrigger(t *testing.T) {
+	push := Job{Event: "push", Branch: "main", DefaultBranch: "main"}
+	feature := Job{Event: "push", Branch: "feature", DefaultBranch: "main"}
+	pr := Job{Event: "pull_request", Branch: "feature", TargetBranch: "main", DefaultBranch: "main"}
+	person := Job{Branch: "feature", DefaultBranch: "main"}
+	none := parser.Trigger{}
+	all := parser.Trigger{Branches: []string{"*"}, Events: []string{"push", "pull_request"}}
+	release := parser.Trigger{Branches: []string{"release-*"}}
+	for _, c := range []struct {
+		name string
+		t    parser.Trigger
+		job  Job
+		want bool
+	}{
+		{"default branch", none, push, true},
+		{"other branch", none, feature, false},
+		{"pull requests are opt-in", none, pr, false},
+		{"started by a person", none, person, true},
+		{"all, push", all, feature, true},
+		{"all, pull request", all, pr, true},
+		{"pattern misses", release, push, false},
+		{"pattern hits", release, Job{Event: "push", Branch: "release-2"}, true},
+	} {
+		assert.Equal(t, c.want, triggered(c.t, c.job), c.name)
+	}
 }

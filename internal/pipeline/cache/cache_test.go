@@ -1,8 +1,11 @@
 package cache
 
 import (
+	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -155,4 +158,25 @@ func TestGenerateCacheKey(t *testing.T) {
 
 	// Key is a hex-encoded SHA-256 (64 characters).
 	assert.Len(t, key1, 64)
+}
+
+// The file name was once made from the first 16 characters of the key only, so
+// all caches of one project ended up in the same file.
+func TestKeysWithTheSameBeginningDoNotCollide(t *testing.T) {
+	c, err := NewCache(t.TempDir(), 1<<20)
+	require.NoError(t, err)
+	for _, key := range []string{"a-long-project-name/one", "a-long-project-name/two"} {
+		require.NoError(t, c.SaveArchive(key, nil, strings.NewReader(key)))
+	}
+	for _, key := range []string{"a-long-project-name/one", "a-long-project-name/two"} {
+		rc, err := c.OpenArchive(key)
+		require.NoError(t, err)
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		assert.Equal(t, key, string(data))
+	}
+	rc, err := c.OpenArchive("unknown")
+	assert.NoError(t, err)
+	assert.Nil(t, rc)
+	assert.Error(t, c.SaveArchive("big", nil, io.LimitReader(rand.New(rand.NewSource(1)), 2<<20)), "larger than the cache")
 }

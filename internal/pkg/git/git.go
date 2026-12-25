@@ -17,8 +17,8 @@ import (
 // GitOptions controls behaviour for clone and pull operations.
 type GitOptions struct {
 	Branch string `json:"branch"`
-	Depth  int    `json:"depth"`  // 0 means full clone
-	Token  string `json:"token"`  // personal access token for HTTPS auth
+	Depth  int    `json:"depth"` // 0 means full clone
+	Token  string `json:"token"` // personal access token for HTTPS auth
 }
 
 // WebhookEvent is a normalised representation of a push or pull-request
@@ -46,12 +46,12 @@ const (
 
 // PullRequestInfo carries metadata about a pull/merge request.
 type PullRequestInfo struct {
-	Number      int    `json:"number"`
-	Title       string `json:"title"`
-	Action      string `json:"action"` // opened, closed, merged, synchronize
+	Number       int    `json:"number"`
+	Title        string `json:"title"`
+	Action       string `json:"action"` // opened, closed, merged, synchronize
 	SourceBranch string `json:"source_branch"`
 	TargetBranch string `json:"target_branch"`
-	URL         string `json:"url"`
+	URL          string `json:"url"`
 }
 
 // --- Git operations ---
@@ -238,10 +238,10 @@ func ParseGitHubWebhook(payload []byte, secret string) (*WebhookEvent, error) {
 
 // gitlabPushPayload is the subset of the GitLab push webhook.
 type gitlabPushPayload struct {
-	Ref        string `json:"ref"`
-	After      string `json:"after"`
-	UserName   string `json:"user_name"`
-	Project    struct {
+	Ref      string `json:"ref"`
+	After    string `json:"after"`
+	UserName string `json:"user_name"`
+	Project  struct {
 		PathWithNamespace string `json:"path_with_namespace"`
 	} `json:"project"`
 	Commits []struct {
@@ -251,8 +251,8 @@ type gitlabPushPayload struct {
 
 // gitlabMRPayload is the subset of the GitLab merge request webhook.
 type gitlabMRPayload struct {
-	ObjectKind       string `json:"object_kind"`
-	User             struct {
+	ObjectKind string `json:"object_kind"`
+	User       struct {
 		Username string `json:"username"`
 	} `json:"user"`
 	Project struct {

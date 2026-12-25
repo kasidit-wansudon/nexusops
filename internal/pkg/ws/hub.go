@@ -34,10 +34,10 @@ const (
 
 // Message is the envelope sent over WebSocket connections.
 type Message struct {
-	Type      MessageType    `json:"type"`
-	Room      string         `json:"room"`
+	Type      MessageType     `json:"type"`
+	Room      string          `json:"room"`
 	Payload   json.RawMessage `json:"payload"`
-	Timestamp time.Time      `json:"timestamp"`
+	Timestamp time.Time       `json:"timestamp"`
 }
 
 // BuildLogPayload is the payload for build log messages.
@@ -135,20 +135,15 @@ func (c *Client) ReadPump() {
 		if err := json.Unmarshal(message, &msg); err == nil {
 			switch msg.Action {
 			case "join":
-				c.hub.JoinRoom(c, msg.Room)
-				continue
+				if c.hub.Authorize == nil || c.hub.Authorize(c.userID, msg.Room) {
+					c.hub.JoinRoom(c, msg.Room)
+				}
 			case "leave":
 				c.hub.LeaveRoom(c, msg.Room)
-				continue
 			}
 		}
 
-		// Broadcast non-command messages to the client's rooms.
-		c.mu.RLock()
-		for room := range c.rooms {
-			c.hub.BroadcastToRoom(room, message)
-		}
-		c.mu.RUnlock()
+		// Clients only listen: anything else they send is ignored.
 	}
 }
 
@@ -171,20 +166,7 @@ func (c *Client) WritePump() {
 				return
 			}
 
-			w, err := c.conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			_, _ = w.Write(message)
-
-			// Drain any queued messages into the same write.
-			n := len(c.send)
-			for i := 0; i < n; i++ {
-				_, _ = w.Write([]byte("\n"))
-				_, _ = w.Write(<-c.send)
-			}
-
-			if err := w.Close(); err != nil {
+			if err := c.conn.WriteMessage(websocket.TextMessage, message); err != nil {
 				return
 			}
 
@@ -205,6 +187,9 @@ type Hub struct {
 	unregister chan *Client
 	broadcast  chan *Message
 	mu         sync.RWMutex
+
+	// Authorize decides whether a user may join a room; nil allows everything.
+	Authorize func(userID, room string) bool
 }
 
 // NewHub creates a new Hub ready to accept clients.
@@ -226,7 +211,7 @@ func (h *Hub) Run() {
 			h.mu.Lock()
 			h.clients[client] = true
 			h.mu.Unlock()
-			log.Printf("ws: client registered (user=%s, total=%d)", client.userID, len(h.clients))
+			log.Printf("ws: client registered (user=%s, total=%d)", client.userID, h.ClientCount())
 
 		case client := <-h.unregister:
 			h.mu.Lock()
@@ -247,7 +232,7 @@ func (h *Hub) Run() {
 				client.mu.RUnlock()
 			}
 			h.mu.Unlock()
-			log.Printf("ws: client unregistered (user=%s, total=%d)", client.userID, len(h.clients))
+			log.Printf("ws: client unregistered (user=%s, total=%d)", client.userID, h.ClientCount())
 
 		case msg := <-h.broadcast:
 			data, err := json.Marshal(msg)
@@ -363,18 +348,24 @@ func (h *Hub) ClientCount() int {
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+	// The caller has checked a token, which another site cannot know.
+	CheckOrigin:  func(r *http.Request) bool { return true },
+	Subprotocols: []string{Subprotocol},
 }
 
+// Subprotocol is what browsers name when they connect. A browser cannot set
+// headers for a WebSocket, so it sends the token as a second subprotocol.
+const Subprotocol = "nexusops"
+
 // HandleWebSocket upgrades an HTTP connection to a WebSocket, creates a
-// Client, and registers it with the Hub.
-func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
+// Client for the user, who must be authenticated already, and registers it with
+// the Hub.
+func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request, userID string) {
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("ws: upgrade error: %v", err)
 		return
 	}
-	userID := r.URL.Query().Get("user_id")
 	client := NewClient(h, conn, userID)
 	h.RegisterClient(client)
 	go client.WritePump()
