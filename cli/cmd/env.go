@@ -1,342 +1,190 @@
 package cmd
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
-	"text/tabwriter"
-	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/kasidit-wansudon/nexusops/internal/project/env"
 )
 
-func newEnvCmd() *cobra.Command {
+func (a *app) envCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "env",
-		Short: "Manage environment variables",
-		Long:  "Set, get, list, and delete encrypted environment variables",
+		Use: "env", Short: "Manage the variables of an environment",
+		Long: `Variables are stored encrypted and given to the containers at the next
+deployment. Pipelines get those of the environment "build".`,
+	}
+	cmd.PersistentFlags().StringVarP(&a.environment, "env", "e", "production", "environment")
+	path := func(suffix string) (string, error) {
+		p, err := a.projectPath()
+		return p + suffix + "?environment=" + url.QueryEscape(a.environment), err
+	}
+	set := func(cmd *cobra.Command, values map[string]string) error {
+		p, err := a.projectPath()
+		if err != nil {
+			return err
+		}
+		if err := a.call(cmd, http.MethodPut, p+"/env", map[string]any{"environment": a.environment, "variables": values}, nil); err != nil {
+			return err
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Set %d variables for %s; they are used from the next deployment on\n", len(values), a.environment)
+		return nil
 	}
 
-	cmd.AddCommand(
-		newEnvSetCmd(),
-		newEnvGetCmd(),
-		newEnvListCmd(),
-		newEnvDeleteCmd(),
-		newEnvImportCmd(),
-		newEnvExportCmd(),
-	)
-
-	return cmd
-}
-
-func newEnvSetCmd() *cobra.Command {
-	var environment string
-
-	cmd := &cobra.Command{
-		Use:   "set KEY=VALUE [KEY=VALUE...]",
-		Short: "Set environment variables",
-		Args:  cobra.MinimumNArgs(1),
+	cmd.AddCommand(&cobra.Command{
+		Use: "set NAME=VALUE...", Short: "Set variables", Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			projectID, err := getProjectID()
-			if err != nil {
-				return err
-			}
-
+			values := map[string]string{}
 			for _, arg := range args {
-				parts := strings.SplitN(arg, "=", 2)
-				if len(parts) != 2 {
-					return fmt.Errorf("invalid format: %s (expected KEY=VALUE)", arg)
+				name, value, ok := strings.Cut(arg, "=")
+				if !ok {
+					return fmt.Errorf("%q does not look like NAME=VALUE", arg)
 				}
-
-				key, value := parts[0], parts[1]
-				payload, _ := json.Marshal(map[string]string{
-					"key":         key,
-					"value":       value,
-					"environment": environment,
-				})
-
-				url := fmt.Sprintf("%s/api/v1/projects/%s/env", apiURL, projectID)
-				req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
-				if err != nil {
-					return err
-				}
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("Authorization", "Bearer "+apiKey)
-
-				client := &http.Client{Timeout: 10 * time.Second}
-				resp, err := client.Do(req)
-				if err != nil {
-					return fmt.Errorf("failed to set %s: %w", key, err)
-				}
-				resp.Body.Close()
-
-				if resp.StatusCode != http.StatusOK {
-					return fmt.Errorf("failed to set %s: server returned %d", key, resp.StatusCode)
-				}
-
-				fmt.Printf("Set %s for %s environment\n", key, environment)
+				values[name] = value
 			}
-			return nil
+			return set(cmd, values)
 		},
-	}
-
-	cmd.Flags().StringVarP(&environment, "env", "e", "production", "Target environment")
-	return cmd
-}
-
-func newEnvGetCmd() *cobra.Command {
-	var environment string
-
-	cmd := &cobra.Command{
-		Use:   "get KEY",
-		Short: "Get an environment variable value",
-		Args:  cobra.ExactArgs(1),
+	}, &cobra.Command{
+		Use: "import FILE", Short: "Set all variables of a .env file", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			projectID, err := getProjectID()
-			if err != nil {
-				return err
-			}
-
-			url := fmt.Sprintf("%s/api/v1/projects/%s/env/%s?environment=%s",
-				apiURL, projectID, args[0], environment)
-
-			req, err := http.NewRequest("GET", url, nil)
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("failed to get variable: %w", err)
-			}
-			defer resp.Body.Close()
-
-			var result map[string]string
-			json.NewDecoder(resp.Body).Decode(&result)
-			fmt.Println(result["value"])
-			return nil
-		},
-	}
-
-	cmd.Flags().StringVarP(&environment, "env", "e", "production", "Target environment")
-	return cmd
-}
-
-func newEnvListCmd() *cobra.Command {
-	var environment string
-
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List all environment variables",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			projectID, err := getProjectID()
-			if err != nil {
-				return err
-			}
-
-			url := fmt.Sprintf("%s/api/v1/projects/%s/env?environment=%s",
-				apiURL, projectID, environment)
-
-			req, err := http.NewRequest("GET", url, nil)
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("failed to list variables: %w", err)
-			}
-			defer resp.Body.Close()
-
-			type EnvVar struct {
-				Key         string `json:"key"`
-				Value       string `json:"value"`
-				Environment string `json:"environment"`
-				Encrypted   bool   `json:"encrypted"`
-			}
-
-			var vars []EnvVar
-			json.NewDecoder(resp.Body).Decode(&vars)
-
-			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintf(w, "KEY\tVALUE\tENVIRONMENT\tENCRYPTED\n")
-			fmt.Fprintf(w, "---\t-----\t-----------\t---------\n")
-			for _, v := range vars {
-				encrypted := "no"
-				if v.Encrypted {
-					encrypted = "yes"
-				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", v.Key, v.Value, v.Environment, encrypted)
-			}
-			w.Flush()
-			return nil
-		},
-	}
-
-	cmd.Flags().StringVarP(&environment, "env", "e", "production", "Target environment")
-	return cmd
-}
-
-func newEnvDeleteCmd() *cobra.Command {
-	var environment string
-
-	cmd := &cobra.Command{
-		Use:   "delete KEY",
-		Short: "Delete an environment variable",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			projectID, err := getProjectID()
-			if err != nil {
-				return err
-			}
-
-			url := fmt.Sprintf("%s/api/v1/projects/%s/env/%s?environment=%s",
-				apiURL, projectID, args[0], environment)
-
-			req, err := http.NewRequest("DELETE", url, nil)
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("failed to delete variable: %w", err)
-			}
-			resp.Body.Close()
-
-			fmt.Printf("Deleted %s from %s environment\n", args[0], environment)
-			return nil
-		},
-	}
-
-	cmd.Flags().StringVarP(&environment, "env", "e", "production", "Target environment")
-	return cmd
-}
-
-func newEnvImportCmd() *cobra.Command {
-	var environment string
-
-	cmd := &cobra.Command{
-		Use:   "import FILE",
-		Short: "Import environment variables from a .env file",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			projectID, err := getProjectID()
-			if err != nil {
-				return err
-			}
-
 			data, err := os.ReadFile(args[0])
 			if err != nil {
-				return fmt.Errorf("failed to read file: %w", err)
+				return err
 			}
-
-			vars := make(map[string]string)
-			for _, line := range strings.Split(string(data), "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" || strings.HasPrefix(line, "#") {
-					continue
-				}
-				parts := strings.SplitN(line, "=", 2)
-				if len(parts) == 2 {
-					key := strings.TrimSpace(parts[0])
-					value := strings.Trim(strings.TrimSpace(parts[1]), "\"'")
-					vars[key] = value
-				}
+			values, err := parseEnvFile(string(data))
+			if err != nil {
+				return fmt.Errorf("%s: %w", args[0], err)
 			}
-
-			payload, _ := json.Marshal(map[string]interface{}{
-				"variables":   vars,
-				"environment": environment,
-			})
-
-			url := fmt.Sprintf("%s/api/v1/projects/%s/env/import", apiURL, projectID)
-			req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+			return set(cmd, values)
+		},
+	}, &cobra.Command{
+		Use: "list", Short: "List the variables with masked values", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			p, err := path("/env")
 			if err != nil {
 				return err
 			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 30 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("import failed: %w", err)
+			var vars []env.EnvVar
+			if err := a.call(cmd, http.MethodGet, p, nil, &vars); err != nil {
+				return err
 			}
-			resp.Body.Close()
+			rows := [][]any{}
+			for _, v := range vars {
+				rows = append(rows, []any{v.Key, v.Value, v.UpdatedAt.Local().Format("2006-01-02 15:04")})
+			}
+			table(cmd.OutOrStdout(), "NAME VALUE CHANGED", rows)
+			return nil
+		},
+	}, &cobra.Command{
+		Use: "get NAME", Short: "Show one value", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			p, err := path("/env/" + url.PathEscape(args[0]))
+			if err != nil {
+				return err
+			}
+			var v struct{ Value string }
+			if err := a.call(cmd, http.MethodGet, p, nil, &v); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), v.Value)
+			return nil
+		},
+	}, &cobra.Command{
+		Use: "delete NAME", Short: "Delete a variable", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			p, err := path("/env/" + url.PathEscape(args[0]))
+			if err != nil {
+				return err
+			}
+			if err := a.call(cmd, http.MethodDelete, p, nil, nil); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Deleted %s from %s\n", args[0], a.environment)
+			return nil
+		},
+	})
 
-			fmt.Printf("Imported %d variables to %s environment\n", len(vars), environment)
+	var output string
+	export := &cobra.Command{
+		Use: "export", Short: "Write all variables as a .env file", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			p, err := path("/env-export")
+			if err != nil {
+				return err
+			}
+			var values map[string]string
+			if err := a.call(cmd, http.MethodGet, p, nil, &values); err != nil {
+				return err
+			}
+			text := formatEnvFile(values)
+			if output == "" {
+				fmt.Fprint(cmd.OutOrStdout(), text)
+				return nil
+			}
+			if err := os.WriteFile(output, []byte(text), 0o600); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Wrote %d variables to %s\n", len(values), output)
 			return nil
 		},
 	}
-
-	cmd.Flags().StringVarP(&environment, "env", "e", "production", "Target environment")
+	export.Flags().StringVarP(&output, "output", "o", "", "file (default: the terminal)")
+	cmd.AddCommand(export)
 	return cmd
 }
 
-func newEnvExportCmd() *cobra.Command {
-	var (
-		environment string
-		output      string
-	)
-
-	cmd := &cobra.Command{
-		Use:   "export",
-		Short: "Export environment variables to a .env file",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			projectID, err := getProjectID()
+// parseEnvFile reads lines such as NAME=value, export NAME="a value" and
+// comments. Double quotes know \n, \" and \\; single quotes take the text as it is.
+func parseEnvFile(text string) (map[string]string, error) {
+	values := map[string]string{}
+	for i, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
+		if !ok {
+			return nil, fmt.Errorf("line %d does not look like NAME=VALUE", i+1)
+		}
+		value = strings.TrimSpace(value)
+		switch {
+		case strings.HasPrefix(value, `"`):
+			quoted, err := strconv.QuotedPrefix(value)
 			if err != nil {
-				return err
+				return nil, fmt.Errorf("line %d: the quotes are not closed", i+1)
 			}
-
-			url := fmt.Sprintf("%s/api/v1/projects/%s/env/export?environment=%s",
-				apiURL, projectID, environment)
-
-			req, err := http.NewRequest("GET", url, nil)
-			if err != nil {
-				return err
+			value, _ = strconv.Unquote(quoted)
+		case strings.HasPrefix(value, "'"):
+			end := strings.Index(value[1:], "'")
+			if end < 0 {
+				return nil, fmt.Errorf("line %d: the quotes are not closed", i+1)
 			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("export failed: %w", err)
+			value = value[1 : end+1]
+		default:
+			if cut := strings.Index(value, " #"); cut >= 0 {
+				value = strings.TrimSpace(value[:cut])
 			}
-			defer resp.Body.Close()
-
-			var vars map[string]string
-			json.NewDecoder(resp.Body).Decode(&vars)
-
-			var buf strings.Builder
-			buf.WriteString(fmt.Sprintf("# NexusOps Environment Export (%s)\n", environment))
-			buf.WriteString(fmt.Sprintf("# Generated: %s\n\n", time.Now().Format(time.RFC3339)))
-			for k, v := range vars {
-				buf.WriteString(fmt.Sprintf("%s=%q\n", k, v))
-			}
-
-			if output != "" {
-				if err := os.WriteFile(output, []byte(buf.String()), 0600); err != nil {
-					return fmt.Errorf("failed to write file: %w", err)
-				}
-				fmt.Printf("Exported %d variables to %s\n", len(vars), output)
-			} else {
-				fmt.Print(buf.String())
-			}
-			return nil
-		},
+		}
+		values[strings.TrimSpace(name)] = value
 	}
+	return values, nil
+}
 
-	cmd.Flags().StringVarP(&environment, "env", "e", "production", "Target environment")
-	cmd.Flags().StringVarP(&output, "output", "o", "", "Output file path")
-	return cmd
+func formatEnvFile(values map[string]string) string {
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, name := range names {
+		fmt.Fprintf(&b, "%s=%q\n", name, values[name])
+	}
+	return b.String()
 }

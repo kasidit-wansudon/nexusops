@@ -1,268 +1,185 @@
 package cmd
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	pipelinelog "github.com/kasidit-wansudon/nexusops/internal/pipeline/log"
+	"github.com/kasidit-wansudon/nexusops/internal/pipeline/parser"
+	"github.com/kasidit-wansudon/nexusops/internal/pipeline/runner"
+	"github.com/kasidit-wansudon/nexusops/internal/platform"
 )
 
-func newPipelineCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "pipeline",
-		Short: "Manage CI/CD pipelines",
+func checkPipeline(path string) error {
+	p, err := parser.ParseFile(path)
+	if err != nil {
+		return err
 	}
-
-	cmd.AddCommand(
-		newPipelineTriggerCmd(),
-		newPipelineListCmd(),
-		newPipelineStatusCmd(),
-		newPipelineCancelCmd(),
-	)
-
-	return cmd
+	return errors.Join(parser.Validate(p)...)
 }
 
-func newPipelineTriggerCmd() *cobra.Command {
-	var (
-		branch    string
-		configFile string
-	)
+func (a *app) pipelineCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "pipeline", Short: "Run pipelines and look at them"}
 
-	cmd := &cobra.Command{
-		Use:   "trigger [project]",
-		Short: "Trigger a pipeline run",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			projectID := ""
-			if len(args) > 0 {
-				projectID = args[0]
-			} else {
-				var err error
-				projectID, err = getProjectID()
-				if err != nil {
-					return err
-				}
-			}
-
-			config := ""
-			if configFile != "" {
-				data, err := os.ReadFile(configFile)
-				if err != nil {
-					return fmt.Errorf("failed to read config: %w", err)
-				}
-				config = string(data)
-			}
-
-			payload, _ := json.Marshal(map[string]string{
-				"branch": branch,
-				"config": config,
-			})
-
-			url := fmt.Sprintf("%s/api/v1/projects/%s/pipelines/trigger", apiURL, projectID)
-			req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	var branch, file string
+	var follow bool
+	trigger := &cobra.Command{
+		Use: "trigger", Short: "Run the pipeline", Args: cobra.NoArgs,
+		Long: "Runs the pipeline in nexusops.yaml of the repository, or the one in a local file.",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path, err := a.projectPath()
 			if err != nil {
 				return err
 			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 30 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("failed to trigger pipeline: %w", err)
+			req := map[string]string{"branch": branch}
+			if file != "" {
+				if err := checkPipeline(file); err != nil {
+					return err
+				}
+				data, err := os.ReadFile(file)
+				if err != nil {
+					return err
+				}
+				req["config"] = string(data)
 			}
-			defer resp.Body.Close()
-
-			var result map[string]interface{}
-			json.NewDecoder(resp.Body).Decode(&result)
-
-			fmt.Printf("Pipeline triggered for %s\n", projectID)
-			if pipelineID, ok := result["pipeline_id"].(string); ok {
-				fmt.Printf("  Pipeline ID: %s\n", pipelineID)
+			var run platform.Run
+			if err := a.call(cmd, http.MethodPost, path+"/pipelines", req, &run); err != nil {
+				return err
 			}
-			fmt.Printf("  Branch: %s\n", branch)
-			fmt.Println("\nUse 'nexusctl pipeline status' to check progress")
+			fmt.Fprintf(cmd.OutOrStdout(), "Pipeline #%d started: %s\n", run.Number, run.ID)
+			if follow {
+				return a.followRun(cmd, run.ID)
+			}
 			return nil
 		},
 	}
+	trigger.Flags().StringVarP(&branch, "branch", "b", "", "branch (default: the branch of the project)")
+	trigger.Flags().StringVarP(&file, "config", "c", "", "local pipeline file to use instead of the one in the repository")
+	trigger.Flags().BoolVarP(&follow, "follow", "f", false, "show the output and wait for the end")
+	cmd.AddCommand(trigger)
 
-	cmd.Flags().StringVarP(&branch, "branch", "b", "main", "Git branch")
-	cmd.Flags().StringVarP(&configFile, "config", "c", "", "Pipeline config file")
-	return cmd
-}
-
-func newPipelineListCmd() *cobra.Command {
 	var limit int
-
-	cmd := &cobra.Command{
-		Use:   "list [project]",
-		Short: "List pipeline runs",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			projectID := ""
-			if len(args) > 0 {
-				projectID = args[0]
-			} else {
-				var err error
-				projectID, err = getProjectID()
+	list := &cobra.Command{
+		Use: "list", Short: "List the last runs", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			name := a.project
+			if name == "" {
+				cfg, err := projectConfig()
 				if err != nil {
 					return err
 				}
+				name = cfg.Name
 			}
-
-			url := fmt.Sprintf("%s/api/v1/projects/%s/pipelines?limit=%d",
-				apiURL, projectID, limit)
-
-			req, err := http.NewRequest("GET", url, nil)
-			if err != nil {
+			var runs []platform.Run
+			if err := a.call(cmd, http.MethodGet, fmt.Sprintf("/pipelines?project=%s&limit=%d", url.QueryEscape(name), limit), nil, &runs); err != nil {
 				return err
 			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("failed to list pipelines: %w", err)
-			}
-			defer resp.Body.Close()
-
-			type PipelineRun struct {
-				ID        string    `json:"id"`
-				Status    string    `json:"status"`
-				Branch    string    `json:"branch"`
-				Duration  string    `json:"duration"`
-				StartedAt time.Time `json:"started_at"`
-				Commit    string    `json:"commit"`
-			}
-
-			var runs []PipelineRun
-			json.NewDecoder(resp.Body).Decode(&runs)
-
-			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintf(w, "ID\tSTATUS\tBRANCH\tCOMMIT\tDURATION\tSTARTED\n")
+			rows := [][]any{}
 			for _, r := range runs {
-				commit := r.Commit
-				if len(commit) > 8 {
-					commit = commit[:8]
-				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-					r.ID[:8], r.Status, r.Branch, commit, r.Duration,
-					r.StartedAt.Format("15:04:05"))
+				rows = append(rows, []any{r.ID, r.Number, r.Status, r.Event, r.Branch, short(r.Commit), duration(r), r.CreatedAt.Local().Format("2006-01-02 15:04")})
 			}
-			w.Flush()
+			table(cmd.OutOrStdout(), "ID # STATUS EVENT BRANCH COMMIT TIME STARTED", rows)
 			return nil
 		},
 	}
+	list.Flags().IntVarP(&limit, "limit", "n", 10, "number of runs")
+	cmd.AddCommand(list)
 
-	cmd.Flags().IntVarP(&limit, "limit", "n", 10, "Number of runs to show")
+	cmd.AddCommand(&cobra.Command{
+		Use: "status ID", Short: "Show a run and its steps", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var r platform.Run
+			if err := a.call(cmd, http.MethodGet, "/pipelines/"+url.PathEscape(args[0]), nil, &r); err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "%s #%d: %s\n", r.ProjectID, r.Number, r.Status)
+			fmt.Fprintf(out, "Branch: %s  Commit: %s %s\n", r.Branch, short(r.Commit), r.CommitMessage)
+			if r.Error != "" {
+				fmt.Fprintf(out, "Error: %s\n", r.Error)
+			}
+			if r.Image != "" {
+				fmt.Fprintf(out, "Image: %s\n", r.Image)
+			}
+			fmt.Fprintln(out)
+			rows := [][]any{}
+			for _, s := range r.Steps {
+				rows = append(rows, []any{s.StageName, s.StepName, s.Status, s.Duration.Round(100 * time.Millisecond)})
+			}
+			table(out, "STAGE STEP STATUS TIME", rows)
+			return nil
+		},
+	})
+	cmd.AddCommand(&cobra.Command{
+		Use: "logs ID", Short: "Show the output of a run, live while it runs", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error { return a.followRun(cmd, args[0]) },
+	})
+	cmd.AddCommand(&cobra.Command{
+		Use: "cancel ID", Short: "Stop a run", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			err := a.call(cmd, http.MethodPost, "/pipelines/"+url.PathEscape(args[0])+"/cancel", nil, nil)
+			if err == nil {
+				fmt.Fprintln(cmd.OutOrStdout(), "Stopping")
+			}
+			return err
+		},
+	})
 	return cmd
 }
 
-func newPipelineStatusCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "status PIPELINE_ID",
-		Short: "Show pipeline run status",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			url := fmt.Sprintf("%s/api/v1/pipelines/%s", apiURL, args[0])
-
-			req, err := http.NewRequest("GET", url, nil)
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("failed to get pipeline status: %w", err)
-			}
-			defer resp.Body.Close()
-
-			type StepStatus struct {
-				Name     string `json:"name"`
-				Status   string `json:"status"`
-				Duration string `json:"duration"`
-				ExitCode int    `json:"exit_code"`
-			}
-
-			type PipelineDetail struct {
-				ID        string       `json:"id"`
-				Status    string       `json:"status"`
-				Branch    string       `json:"branch"`
-				Steps     []StepStatus `json:"steps"`
-				StartedAt time.Time    `json:"started_at"`
-				EndedAt   *time.Time   `json:"ended_at"`
-				Duration  string       `json:"duration"`
-			}
-
-			var detail PipelineDetail
-			json.NewDecoder(resp.Body).Decode(&detail)
-
-			statusColor := "\033[33m"
-			switch detail.Status {
-			case "success":
-				statusColor = "\033[32m"
-			case "failed":
-				statusColor = "\033[31m"
-			case "running":
-				statusColor = "\033[36m"
-			}
-
-			fmt.Printf("Pipeline: %s\n", detail.ID)
-			fmt.Printf("Status:   %s%s\033[0m\n", statusColor, detail.Status)
-			fmt.Printf("Branch:   %s\n", detail.Branch)
-			fmt.Printf("Duration: %s\n\n", detail.Duration)
-
-			fmt.Println("Steps:")
-			for _, step := range detail.Steps {
-				icon := "○"
-				switch step.Status {
-				case "success":
-					icon = "\033[32m✓\033[0m"
-				case "failed":
-					icon = "\033[31m✗\033[0m"
-				case "running":
-					icon = "\033[36m◐\033[0m"
-				case "skipped":
-					icon = "\033[90m⊘\033[0m"
-				}
-				fmt.Printf("  %s %s (%s)\n", icon, step.Name, step.Duration)
-			}
-			return nil
-		},
+func short(commit string) string {
+	if len(commit) > 8 {
+		return commit[:8]
 	}
+	return commit
 }
 
-func newPipelineCancelCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "cancel PIPELINE_ID",
-		Short: "Cancel a running pipeline",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			url := fmt.Sprintf("%s/api/v1/pipelines/%s/cancel", apiURL, args[0])
-
-			req, err := http.NewRequest("POST", url, nil)
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("failed to cancel pipeline: %w", err)
-			}
-			resp.Body.Close()
-
-			fmt.Printf("Pipeline %s cancelled\n", args[0])
-			return nil
-		},
+func duration(r platform.Run) string {
+	if r.StartedAt == nil {
+		return ""
 	}
+	end := time.Now()
+	if r.FinishedAt != nil {
+		end = *r.FinishedAt
+	}
+	return end.Sub(*r.StartedAt).Round(time.Second).String()
+}
+
+// followRun prints the output of a run. It fails when the run does.
+func (a *app) followRun(cmd *cobra.Command, id string) error {
+	status := ""
+	err := a.follow(cmd, "/pipelines/"+url.PathEscape(id)+"/logs/stream", func(event string, data []byte) {
+		if event == "end" {
+			var end struct{ Status string }
+			_ = json.Unmarshal(data, &end)
+			status = end.Status
+			return
+		}
+		var line pipelinelog.LogEntry
+		if json.Unmarshal(data, &line) == nil {
+			if useColor(cmd) {
+				fmt.Fprintln(cmd.OutOrStdout(), pipelinelog.FormatANSI(&line))
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), pipelinelog.FormatPlain(&line))
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	switch status {
+	case "":
+		return errCancelled
+	case runner.StatusSuccess, runner.StatusSkipped:
+		fmt.Fprintf(cmd.OutOrStdout(), "Pipeline: %s\n", status)
+		return nil
+	}
+	return fmt.Errorf("pipeline: %s", status)
 }

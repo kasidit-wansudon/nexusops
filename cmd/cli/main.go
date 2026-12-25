@@ -1,18 +1,23 @@
+// nexusctl, the command line client of NexusOps.
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/kasidit-wansudon/nexusops/cli/cmd"
 )
 
-const version = "1.0.0"
+var version = "dev"
 
 func main() {
-	rootCmd := cmd.NewRootCmd(version)
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := cmd.NewRootCmd(version).ExecuteContext(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }

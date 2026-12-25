@@ -8,11 +8,11 @@ import (
 )
 
 type CLIConfig struct {
-	APIURL      string            `json:"api_url"`
-	APIKey      string            `json:"api_key"`
-	DefaultTeam string            `json:"default_team"`
+	APIURL      string             `json:"api_url"`
+	APIKey      string             `json:"api_key"`
+	DefaultTeam string             `json:"default_team"`
 	Profiles    map[string]Profile `json:"profiles"`
-	Active      string            `json:"active_profile"`
+	Active      string             `json:"active_profile"`
 }
 
 type Profile struct {

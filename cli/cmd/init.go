@@ -4,246 +4,189 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
 
-const defaultConfig = `# NexusOps Configuration
-# Documentation: https://nexusops.dev/docs/config
-
-name: %s
+// The pipeline of every template; %[1]s is the name of the project.
+var templates = map[string]string{
+	"go": `name: %[1]s
 version: "1.0"
 
-build:
-  dockerfile: Dockerfile
-  context: .
-  cache:
-    - node_modules
-    - .go/pkg
-
+# Steps run in containers with the repository in /workspace.
 pipeline:
   stages:
     - name: test
       steps:
-        - name: lint
-          image: golangci/golangci-lint:latest
+        - name: vet
+          image: golang:1.22
           commands:
-            - golangci-lint run ./...
+            - go vet ./...
         - name: unit-tests
           image: golang:1.22
           commands:
             - go test ./...
           cache:
-            key: go-mod-${CHECKSUM:go.sum}
+            key: go-${CHECKSUM:go.sum}
             paths:
               - /go/pkg/mod
 
-    - name: build
-      steps:
-        - name: build-binary
-          image: golang:1.22
-          commands:
-            - CGO_ENABLED=0 go build -o /app/server ./cmd/api
-          artifacts:
-            paths:
-              - /app/server
-          depends_on:
-            - test
-
-    - name: deploy
-      steps:
-        - name: deploy-production
-          image: nexusops/deployer:latest
-          commands:
-            - nexusctl deploy --image ${IMAGE} --env production
-          depends_on:
-            - build
+# After the pipeline this Dockerfile is built.
+build:
+  dockerfile: Dockerfile
+  context: .
 
 deploy:
-  provider: docker
+  # Uncomment to deploy every successful push to this environment.
+  # on_success: staging
   strategy: rolling
   replicas: 2
   port: 8080
   health_check:
     path: /health
-    interval: 30s
-    timeout: 10s
-    retries: 3
+    interval: 10s
+    timeout: 5s
+    retries: 6
   resources:
     cpu: "500m"
-    memory: "256Mi"
-
-notifications:
-  slack:
-    webhook_url: "${SLACK_WEBHOOK_URL}"
-    channel: "#deployments"
-`
-
-func newInitCmd() *cobra.Command {
-	var (
-		name      string
-		force     bool
-		template  string
-	)
-
-	cmd := &cobra.Command{
-		Use:   "init [project-name]",
-		Short: "Initialize a new NexusOps project",
-		Long:  "Creates a nexusops.yaml configuration file in the current directory",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) > 0 {
-				name = args[0]
-			}
-			if name == "" {
-				dir, err := os.Getwd()
-				if err != nil {
-					return fmt.Errorf("failed to get working directory: %w", err)
-				}
-				name = filepath.Base(dir)
-			}
-
-			configPath := "nexusops.yaml"
-			if _, err := os.Stat(configPath); err == nil && !force {
-				return fmt.Errorf("nexusops.yaml already exists (use --force to overwrite)")
-			}
-
-			var content string
-			switch template {
-			case "go":
-				content = fmt.Sprintf(defaultConfig, name)
-			case "node":
-				content = generateNodeConfig(name)
-			case "laravel":
-				content = generateLaravelConfig(name)
-			default:
-				content = fmt.Sprintf(defaultConfig, name)
-			}
-
-			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
-				return fmt.Errorf("failed to write config: %w", err)
-			}
-
-			fmt.Printf("Initialized NexusOps project '%s'\n", name)
-			fmt.Println("Created nexusops.yaml")
-			fmt.Println("\nNext steps:")
-			fmt.Println("  1. Edit nexusops.yaml to match your project")
-			fmt.Println("  2. Run 'nexusctl deploy' to deploy")
-			fmt.Println("  3. Run 'nexusctl status' to check deployment status")
-			return nil
-		},
-	}
-
-	cmd.Flags().StringVarP(&name, "name", "n", "", "Project name")
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Overwrite existing config")
-	cmd.Flags().StringVarP(&template, "template", "t", "go", "Config template (go, node, laravel)")
-
-	return cmd
-}
-
-func generateNodeConfig(name string) string {
-	return fmt.Sprintf(`name: %s
+    memory: 256Mi
+`,
+	"node": `name: %[1]s
 version: "1.0"
 
-build:
-  dockerfile: Dockerfile
-  context: .
-  cache:
-    - node_modules
-    - .next/cache
-
+# Steps run in containers with the repository in /workspace.
 pipeline:
   stages:
     - name: test
       steps:
-        - name: lint
-          image: node:20-alpine
-          commands:
-            - npm ci
-            - npm run lint
-        - name: unit-tests
-          image: node:20-alpine
+        - name: tests
+          image: node:22-alpine
           commands:
             - npm ci
             - npm test
           cache:
             key: npm-${CHECKSUM:package-lock.json}
             paths:
-              - node_modules
+              - /root/.npm
 
-    - name: build
-      steps:
-        - name: build-app
-          image: node:20-alpine
-          commands:
-            - npm ci
-            - npm run build
-          artifacts:
-            paths:
-              - .next/
-              - dist/
-          depends_on:
-            - test
+# After the pipeline this Dockerfile is built.
+build:
+  dockerfile: Dockerfile
+  context: .
 
 deploy:
-  provider: docker
+  # Uncomment to deploy every successful push to this environment.
+  # on_success: staging
   strategy: rolling
   replicas: 2
   port: 3000
   health_check:
-    path: /api/health
-    interval: 30s
-    timeout: 10s
-    retries: 3
-`, name)
-}
-
-func generateLaravelConfig(name string) string {
-	return fmt.Sprintf(`name: %s
+    path: /health
+    interval: 10s
+    timeout: 5s
+    retries: 6
+`,
+	"laravel": `name: %[1]s
 version: "1.0"
 
-build:
-  dockerfile: Dockerfile
-  context: .
-  cache:
-    - vendor
-    - node_modules
-
+# Steps run in containers with the repository in /workspace.
 pipeline:
   stages:
     - name: test
       steps:
-        - name: php-tests
-          image: php:8.3-cli
+        - name: tests
+          image: composer:2
           commands:
             - composer install --no-interaction
             - php artisan test
-          services:
-            - name: mysql
-              image: mysql:8.0
-              env:
-                MYSQL_DATABASE: testing
-                MYSQL_ROOT_PASSWORD: secret
+          env:
+            APP_ENV: testing
+            DB_CONNECTION: sqlite
+            DB_DATABASE: ":memory:"
+          cache:
+            key: composer-${CHECKSUM:composer.lock}
+            paths:
+              - /tmp/cache
 
-    - name: build
-      steps:
-        - name: build-assets
-          image: node:20-alpine
-          commands:
-            - npm ci
-            - npm run build
-          depends_on:
-            - test
+# After the pipeline this Dockerfile is built.
+build:
+  dockerfile: Dockerfile
+  context: .
 
 deploy:
-  provider: docker
+  # Uncomment to deploy every successful push to this environment.
+  # on_success: staging
   strategy: blue-green
   replicas: 2
   port: 8000
   health_check:
     path: /up
-    interval: 30s
-    timeout: 10s
-    retries: 3
-`, name)
+    interval: 10s
+    timeout: 5s
+    retries: 6
+`,
+}
+
+func newInitCmd() *cobra.Command {
+	var force bool
+	var template string
+	cmd := &cobra.Command{
+		Use: "init [name]", Short: "Write a nexusops.yaml for this directory", Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			content, ok := templates[template]
+			if !ok {
+				return fmt.Errorf("unknown template %q (go, node, laravel)", template)
+			}
+			name := ""
+			if len(args) > 0 {
+				name = args[0]
+			} else {
+				dir, err := os.Getwd()
+				if err != nil {
+					return err
+				}
+				name = projectName(filepath.Base(dir))
+			}
+			if name == "" || name != projectName(name) {
+				return fmt.Errorf("%q is not a valid name: use up to 40 of a-z, 0-9 and hyphens", name)
+			}
+			mode := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+			if force {
+				mode = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+			}
+			f, err := os.OpenFile(projectFile, mode, 0o644)
+			if err != nil {
+				if os.IsExist(err) {
+					return fmt.Errorf("%s exists already (--force replaces it)", projectFile)
+				}
+				return err
+			}
+			defer f.Close()
+			if _, err := fmt.Fprintf(f, content, name); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s for %s\n\nNext:\n  nexusctl project create --repo <address of the git repository>\n  nexusctl pipeline trigger --follow\n", projectFile, name)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "replace an existing file")
+	cmd.Flags().StringVarP(&template, "template", "t", "go", "go, node or laravel")
+	return cmd
+}
+
+// projectName turns a directory name into a valid project name.
+func projectName(dir string) string {
+	name := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			return r
+		}
+		return '-'
+	}, strings.ToLower(dir))
+	name = strings.Trim(name, "-")
+	if len(name) > 40 {
+		name = strings.Trim(name[:40], "-")
+	}
+	return name
 }
