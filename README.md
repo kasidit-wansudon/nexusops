@@ -126,9 +126,10 @@ restart, and every address with every role. `internal/pkg/docker/dockertest` pla
 | `frontend/` | dashboard |
 | `deploy/` | Dockerfiles, Kubernetes manifests, Terraform for an EKS cluster |
 
-Pushes to `main` run the CI workflow, which pushes the images to ghcr.io when everything passes. The
-workflow files are older than the code: the lint job needs golangci-lint 2 and the release for tags
-`v*` builds the wrong path for nexusctl, so there is no release yet.
+The CI workflow is switched off for now: its lint job uses golangci-lint 1, which cannot read Go
+1.26, so it can never pass (on 25 December 2026 all other jobs that ran did). Once it uses golangci-lint
+2, a push to `main` will also push the images to ghcr.io. The release workflow for tags `v*` builds the
+wrong path for nexusctl, so there is no release yet.
 
 ## What it does not do
 
