@@ -113,6 +113,9 @@ type Deployment struct {
 	StartedAt   time.Time          `json:"started_at"`
 	FinishedAt  *time.Time         `json:"finished_at"`
 	ExpiresAt   *time.Time         `json:"expires_at,omitempty"` // previews only
+	// Interrupted: the server died while this version was being replaced, and it
+	// has not been seen in full size since.
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 // Run is one execution of a pipeline.

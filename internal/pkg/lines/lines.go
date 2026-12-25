@@ -36,6 +36,14 @@ func NewWriter(emit func(line string), whole ...string) *Writer {
 	return w
 }
 
+// NewStampedWriter is for the output of a service, where every line starts with its
+// time. Docker keeps a long line in pieces of 16 KB and writes the time in front of
+// each of them, without a line end in between: cutting there, and not elsewhere,
+// leaves no time in the middle of the text.
+func NewStampedWriter(emit func(line string)) *Writer {
+	return &Writer{emit: emit, max: len("2006-01-02T15:04:05.000000000Z ") + Max}
+}
+
 func (w *Writer) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) > 0 {

@@ -6,7 +6,8 @@
 // this machine, with its volume mapped to a temporary directory. A container
 // that publishes a port becomes a web server on a free port. An image whose
 // name contains "missing" cannot be pulled, one that contains "broken" starts
-// but answers every request with status 500.
+// but answers every request with status 500, one that contains "wordy" writes a
+// line of 40,000 characters.
 package dockertest
 
 import (
@@ -200,7 +201,6 @@ func (d *Daemon) Restart(image string) {
 	var ended []*Container
 	for _, c := range d.containers {
 		if c.Config.Image == image && !c.Running {
-			c.done = make(chan struct{})
 			ended = append(ended, c)
 		}
 	}
@@ -419,6 +419,14 @@ func (d *Daemon) local(c *Container, path string) string {
 func (d *Daemon) start(c *Container) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if c.Running {
+		return nil
+	}
+	select {
+	case <-c.done: // it has run before
+		c.done = make(chan struct{})
+	default:
+	}
 	c.Running = true
 	d.Started = append(d.Started, c.Config.Image)
 
@@ -467,6 +475,9 @@ func (d *Daemon) start(c *Container) error {
 	u, _ := url.Parse(c.server.URL)
 	c.hostPort = u.Port()
 	c.lines = append(c.lines, logLine{time.Now(), "INFO listening"}, logLine{time.Now(), "ERROR first request failed"})
+	if strings.Contains(image, "wordy") {
+		c.lines = append(c.lines, logLine{time.Now(), strings.Repeat("x", 40_000)})
+	}
 	return nil
 }
 
@@ -550,10 +561,15 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request, c *Cont
 		out, errOut := c.stdout, c.stderr
 		for _, line := range c.lines {
 			if !line.at.Before(unixTime(r.URL.Query().Get("since"))) {
-				if r.URL.Query().Get("timestamps") == "1" {
-					out = append(out, line.at.UTC().Format(time.RFC3339Nano+" ")...)
+				// Docker keeps a long line in pieces, each with its time.
+				for text := line.text + "\n"; text != ""; {
+					piece := text[:min(len(text), 16*1024)]
+					text = text[len(piece):]
+					if r.URL.Query().Get("timestamps") == "1" {
+						out = append(out, line.at.UTC().Format("2006-01-02T15:04:05.000000000Z ")...)
+					}
+					out = append(out, piece...)
 				}
-				out = append(out, line.text+"\n"...)
 			}
 		}
 		d.mu.Unlock()

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -67,7 +68,7 @@ func (s *Service) follow(d *Deployment, id, name string, read func(ctx context.C
 		last := since // both writers are called by the same goroutine
 		writer := func() io.WriteCloser {
 			at := time.Now() // of the last line, for the pieces of a long one
-			return lines.NewWriter(func(line string) {
+			return lines.NewStampedWriter(func(line string) {
 				if stamp, text, ok := strings.Cut(line, " "); ok {
 					if t, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
 						at, line = t, text
@@ -185,6 +186,7 @@ func (s *Service) Check(ctx context.Context) {
 	s.syncRoutes(ctx)
 	if dockerErr == nil {
 		s.removeLeftovers(ctx)
+		s.resume()
 	}
 	s.Sessions.Cleanup()
 	if s.cfg.AdminKey != "" {
@@ -315,16 +317,36 @@ func (s *Service) removeLeftovers(ctx context.Context) {
 	}
 }
 
+// unfinished is an active version whose replacement was interrupted by a crash.
+type unfinished struct {
+	d    *Deployment
+	next time.Time     // when to try again
+	wait time.Duration // after the next failure
+}
+
+// settled is how long after the start of the server a replica that looks fine can
+// still end, because Docker had been asked to stop it before the crash.
+const settled = 30 * time.Second
+
 // resume brings the versions back to their full size whose replacement was
-// interrupted by a crash. What the new version has left is removed by the next
-// check.
+// interrupted by a crash: replicas that were stopped are started again, missing
+// ones are replaced. When that fails, a later check tries again. What the new
+// version has left is removed by the next check.
 func (s *Service) resume() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, halted := range s.halted {
-		d := s.active(halted.ProjectID, halted.Environment)
-		key := halted.ProjectID + "/" + halted.Environment
-		if d == nil || d.Spec.Provider != "docker" || s.onDocker == nil || s.busy[key] {
+	if s.ctx.Err() != nil {
+		return
+	}
+	var open []*unfinished
+	for _, u := range s.halted {
+		d := u.d
+		if d.Status != DeployActive || d.Spec.Provider != "docker" || s.onDocker == nil {
+			continue
+		}
+		open = append(open, u)
+		key := d.ProjectID + "/" + d.Environment
+		if s.busy[key] || time.Now().Before(u.next) {
 			continue
 		}
 		s.busy[key] = true
@@ -332,20 +354,30 @@ func (s *Service) resume() {
 		s.work.Add(1)
 		go func() {
 			defer s.work.Done()
-			replicas, err := s.scaleOnDocker(s.ctx, d, have, d.Spec.Replicas)
+			replicas, changed, err := s.scaleOnDocker(s.ctx, d, have, d.Spec.Replicas)
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if err != nil {
-				s.logf("v%d of %s could not be completed after the interrupted deployment: %v", d.Version, key, err)
-			} else {
-				d.Replicas = replicas
+			defer s.release(d.ProjectID, d.Environment)
+			switch {
+			case err != nil:
+				u.next = time.Now().Add(u.wait)
+				u.wait = min(max(2*u.wait, monitorInterval), 5*time.Minute)
+				if s.ctx.Err() == nil {
+					s.logf("v%d of %s could not be completed after the interrupted deployment: %v", d.Version, key, err)
+				}
+			case !changed && time.Since(s.started) > settled:
+				d.Interrupted = false
+				s.halted = slices.DeleteFunc(s.halted, func(x *unfinished) bool { return x == u })
+				s.save()
+			case changed:
+				s.logf("v%d of %s runs in full size again after the interrupted deployment", d.Version, key)
+				d.Replicas, d.URL = replicas, s.url(&Deployment{ProjectID: d.ProjectID, Environment: d.Environment, Spec: d.Spec, Replicas: replicas})
 				s.watch(d)
+				s.save()
 			}
-			s.release(d.ProjectID, d.Environment)
-			s.save()
 		}()
 	}
-	s.halted = nil
+	s.halted = open
 }
 
 func (s *Service) followPods(ctx context.Context, d *Deployment) {

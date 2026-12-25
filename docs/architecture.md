@@ -17,7 +17,9 @@ the file. Rollouts and pipeline runs are goroutines; there is at most one rollou
 A restart does not touch deployed services. Runs and rollouts that were interrupted are marked as
 failed; when the server is stopped in an orderly way, a rollout first restores the old version.
 Afterwards the server finds its containers again by the IDs it has written down. After a crash in the
-middle of a rollout it starts the missing replicas of the old version again.
+middle of a rollout it starts the replicas of the old version again that are missing or were stopped,
+and tries that until it succeeds. Containers of other versions that somebody has stopped by hand stay
+as they are; changing the number of replicas starts them again.
 
 Every container carries the ID of its deployment as a label. A container whose deployment is known
 but no longer uses it is removed by the next check: what a crash has left, or what Docker could not

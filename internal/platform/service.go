@@ -67,10 +67,11 @@ type Service struct {
 	mu        sync.Mutex
 	state     state
 	saveErr   error
-	busy      map[string]bool               // "<project>/<environment>" with a rollout in progress
-	waiting   map[string]*waitingBuild      // the same -> build to deploy when the rollout has ended
-	closing   map[string]bool               // the same -> to be stopped when the rollout has ended
-	halted    []*Deployment                 // rollouts that the last stop of the server has interrupted
+	busy      map[string]bool          // "<project>/<environment>" with a rollout in progress
+	waiting   map[string]*waitingBuild // the same -> build to deploy when the rollout has ended
+	closing   map[string]bool          // the same -> to be stopped when the rollout has ended
+	halted    []*unfinished            // versions whose replacement the last stop of the server has interrupted
+	started   time.Time
 	cancels   map[string]context.CancelFunc // run ID -> cancel
 	routes    map[string]Route              // subdomain -> wanted route
 	followers map[string]context.CancelFunc // replica ID -> stop reading its log
@@ -112,7 +113,8 @@ func New(cfg *config.AppConfig, opts Options) (s *Service, newAdminKey string, e
 		notifier: notification.NewDispatcher(2),
 		vars:     vars, keys: apikey.NewManager(key), teams: member.NewManager(),
 		events: activity.NewFeed(maxEvents), roles: role.DefaultRoles(),
-		slot: make(chan struct{}, cfg.MaxRuns), busy: map[string]bool{}, cancels: map[string]context.CancelFunc{},
+		started: time.Now(),
+		slot:    make(chan struct{}, cfg.MaxRuns), busy: map[string]bool{}, cancels: map[string]context.CancelFunc{},
 		waiting: map[string]*waitingBuild{}, closing: map[string]bool{},
 		routes: map[string]Route{}, followers: map[string]context.CancelFunc{}, readUpTo: map[string]time.Time{},
 		logStart: map[string]int{}, seenAcks: map[string]string{},

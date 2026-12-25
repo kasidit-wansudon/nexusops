@@ -103,7 +103,14 @@ func (s *Service) load() error {
 	for _, d := range s.state.Deployments {
 		if d.Status == DeployRunning {
 			d.Status, d.Error, d.FinishedAt = DeployFailed, "the server was stopped during this deployment", &now
-			s.halted = append(s.halted, d)
+			if active := s.active(d.ProjectID, d.Environment); active != nil {
+				active.Interrupted = true
+			}
+		}
+	}
+	for _, d := range s.state.Deployments {
+		if d.Status == DeployActive && d.Interrupted {
+			s.halted = append(s.halted, &unfinished{d: d})
 		}
 	}
 	return nil

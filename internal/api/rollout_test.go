@@ -185,8 +185,16 @@ func TestCrashDuringARollout(t *testing.T) {
 	close(dead)
 	i.stop()
 
-	i.docker.Before(func(string, string) error { return nil })
+	// Docker is not ready yet when the server starts.
+	i.docker.Before(func(action, _ string) error {
+		if action == "create" {
+			return errors.New("not ready yet")
+		}
+		return nil
+	})
 	i.start()
+	time.Sleep(200 * time.Millisecond)
+	i.docker.Before(func(string, string) error { return nil })
 	require.Eventually(t, func() bool {
 		i.service.Check(context.Background())
 		return strings.Join(i.docker.Containers(), " ") == "app:1 app:1 app:1"
@@ -194,6 +202,94 @@ func TestCrashDuringARollout(t *testing.T) {
 	active := i.running("shop", "production")
 	assert.Equal(t, 1, active.Version)
 	assert.Equal(t, platform.HealthHealthy, active.Health.Status)
+}
+
+// Docker takes seconds to stop a container. When the server dies in that time, the
+// old container has ended but still exists, and nobody but NexusOps starts it
+// again.
+func TestCrashWhileAnOldReplicaIsStopped(t *testing.T) {
+	for _, name := range []string{"it has stopped", "it is still stopping", "the server dies twice"} {
+		t.Run(name, func(t *testing.T) {
+			stopsLater := name == "it is still stopping"
+			i := install(t)
+			i.project("shop")
+			require.Equal(t, platform.DeployActive, i.deploy("shop", with(spec, "image", "app:1", "replicas", 1)).Status)
+
+			reached, dead, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			i.docker.Before(func(action, image string) error {
+				select {
+				case <-dead:
+					return errors.New("the server is dead")
+				default:
+				}
+				if image == "app:1" && (action == "remove" || (stopsLater && action == "stop")) {
+					close(reached)
+					<-dead
+					if stopsLater {
+						<-stopped // Docker goes on with what it was asked for
+						return nil
+					}
+					return errors.New("the server is dead")
+				}
+				return nil
+			})
+			require.Equal(t, http.StatusAccepted, i.admins("POST", "/api/v1/projects/shop/deploy", with(spec, "image", "app:2", "replicas", 1), nil))
+			<-reached
+			i.kill()
+			close(dead)
+			old := *i
+			ended := make(chan struct{})
+			go func() { old.stop(); close(ended) }()
+			if !stopsLater {
+				<-ended
+			}
+			i.docker.Before(func(action, image string) error {
+				if image == "app:1" && (action == "remove" || action == "start") {
+					return errors.New("not now")
+				}
+				return nil
+			})
+			if name == "the server dies twice" {
+				i.start()
+				i.kill()
+				i.stop()
+			}
+			i.docker.Before(func(action, image string) error {
+				if image == "app:1" && action == "remove" {
+					return errors.New("only the dead server wants that")
+				}
+				return nil
+			})
+			i.start()
+			if stopsLater {
+				i.service.Check(context.Background())
+				close(stopped)
+				<-ended
+			}
+			require.Eventually(t, func() bool {
+				i.service.Check(context.Background())
+				status, body := i.visit("shop.test.local")
+				return status == http.StatusOK && body == "hello from app:1" &&
+					strings.Join(i.docker.Containers(), " ") == "app:1"
+			}, 10*time.Second, 50*time.Millisecond, "the active version serves again: %v", i.docker.Names())
+		})
+	}
+}
+
+// A stopped container is not a replica that serves.
+func TestScaleStartsStoppedReplicasAgain(t *testing.T) {
+	i := install(t)
+	i.project("shop")
+	require.Equal(t, platform.DeployActive, i.deploy("shop", with(spec, "image", "app:1")).Status)
+	i.docker.Crash("app:1")
+	i.service.Check(context.Background())
+	require.Equal(t, platform.HealthDown, i.running("shop", "production").Health.Status)
+	d, status := i.scale("shop", 2)
+	require.Equal(t, http.StatusOK, status)
+	assert.Len(t, d.Replicas, 2)
+	assert.Equal(t, []string{"app:1", "app:1"}, i.docker.Containers())
+	status, _ = i.visit("shop.test.local")
+	assert.Equal(t, http.StatusOK, status)
 }
 
 func TestAContainerThatCouldNotBeRemovedIsTriedAgain(t *testing.T) {
@@ -448,6 +544,16 @@ func TestEveryLineOfACrashingServiceIsLoggedOnce(t *testing.T) {
 	i.service.Check(context.Background())
 	require.Eventually(t, func() bool { return len(i.messages()) >= 4 }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, append(start, start...), i.messages())
+}
+
+func TestALongLineOfAService(t *testing.T) {
+	i := install(t)
+	i.project("shop")
+	require.Equal(t, platform.DeployActive, i.deploy("shop", with(spec, "image", "wordy:1", "replicas", 1)).Status)
+	require.Eventually(t, func() bool { return len(i.messages()) >= 5 }, 5*time.Second, 10*time.Millisecond)
+	pieces := i.messages()[2:]
+	assert.Len(t, pieces, 3)
+	assert.Equal(t, strings.Repeat("x", 40_000), strings.Join(pieces, ""), "the times Docker writes in between are not part of the text")
 }
 
 // The memory of the test installation holds 1000 lines per run.

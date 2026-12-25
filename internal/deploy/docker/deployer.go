@@ -3,6 +3,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -134,11 +135,28 @@ func (d *Deployer) Owned(ctx context.Context) ([]Owned, error) {
 	return list, nil
 }
 
-// Gone reports whether the container of a replica does not exist any more. A
-// container that has only ended is not gone.
-func (d *Deployer) Gone(ctx context.Context, r strategy.Replica) bool {
-	_, err := d.client.Inspect(ctx, r.ID)
-	return err != nil && pkgdocker.IsNotFound(err)
+// Revive starts a replica again whose container has ended, and returns it with its
+// present address. A container that somebody has stopped stays that way otherwise,
+// even with a restart policy. ended is true when it had to be started; gone when
+// the container does not exist or cannot be started, in which case it is removed.
+func (d *Deployer) Revive(ctx context.Context, r strategy.Replica, port int) (revived strategy.Replica, ended, gone bool, err error) {
+	state, err := d.client.Inspect(ctx, r.ID)
+	if err != nil {
+		if pkgdocker.IsNotFound(err) {
+			return r, false, true, nil
+		}
+		return r, false, false, err
+	}
+	if state.Running {
+		return r, false, false, nil
+	}
+	if err = d.client.StartContainer(ctx, r.ID); err == nil {
+		r.Address, err = d.Address(ctx, r, port)
+	}
+	if err != nil {
+		return r, true, true, errors.Join(err, d.Stop(ctx, r))
+	}
+	return r, true, false, nil
 }
 
 // Address returns where a running replica can be reached. A published port

@@ -359,7 +359,7 @@ func (s *Service) rollOut(d, previous *Deployment, target *strategy.DeployTarget
 		s.record(activity.EventDeployFailed, d.DeployedBy, d.ProjectID, fmt.Sprintf("deployment of v%d to %s failed: %s", d.Version, d.Environment, firstLine(d.Error)))
 	} else {
 		if previous != nil {
-			previous.Status, previous.Replicas = DeploySuperseded, []strategy.Replica{}
+			previous.Status, previous.Replicas, previous.Interrupted = DeploySuperseded, []strategy.Replica{}, false
 		}
 		d.Status, d.Replicas = DeployActive, replicas
 		d.URL = s.url(d)
@@ -573,7 +573,7 @@ func (s *Service) Scale(ctx context.Context, a Actor, project, environment strin
 	if d.Spec.Provider == "kubernetes" {
 		err = s.onK8s.Scale(ctx, subdomain(project, environment), replicas)
 	} else {
-		have, err = s.scaleOnDocker(ctx, d, have, replicas)
+		have, _, err = s.scaleOnDocker(ctx, d, have, replicas)
 	}
 
 	s.mu.Lock()
@@ -590,12 +590,41 @@ func (s *Service) Scale(ctx context.Context, a Actor, project, environment strin
 	return d.clone(), s.saveErr
 }
 
-func (s *Service) scaleOnDocker(ctx context.Context, d *Deployment, have []strategy.Replica, replicas int) ([]strategy.Replica, error) {
+// scaleOnDocker returns as many replicas of a deployment as wanted, all of them
+// running: those of before, except that stopped ones are started again and missing
+// ones are replaced. changed is false when there was nothing to do.
+func (s *Service) scaleOnDocker(ctx context.Context, d *Deployment, before []strategy.Replica, replicas int) (all []strategy.Replica, changed bool, err error) {
 	if s.onDocker == nil {
-		return nil, invalid("this server has no connection to Docker")
+		return nil, false, invalid("this server has no connection to Docker")
+	}
+	target, missing, err := s.target(d)
+	if err != nil {
+		return nil, false, err
+	}
+	var have []strategy.Replica
+	for _, r := range before {
+		r, ended, gone, err := s.onDocker.Revive(ctx, r, d.Spec.Port)
+		if err != nil && !gone {
+			return nil, false, err
+		}
+		if err != nil {
+			s.logf("replica %s is replaced: %v", r.Name, err)
+		}
+		changed = changed || ended || gone
+		if gone {
+			continue
+		}
+		if ended {
+			if err := s.onDocker.WaitHealthy(ctx, target, r); err != nil {
+				s.logf("replica %s was started again, but: %v", r.Name, err)
+			}
+		}
+		have = append(have, r)
+	}
+	if !changed && len(have) == replicas {
+		return have, false, nil
 	}
 	infra := s.onDocker.Infra(s.router(d))
-	have = slices.DeleteFunc(have, func(r strategy.Replica) bool { return s.onDocker.Gone(ctx, r) })
 	route := func(set []strategy.Replica) error {
 		backends := make([]strategy.Backend, 0, len(set))
 		for _, r := range set {
@@ -606,28 +635,24 @@ func (s *Service) scaleOnDocker(ctx context.Context, d *Deployment, have []strat
 
 	if replicas < len(have) {
 		if err := route(have[:replicas]); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if err := strategy.StopAll(ctx, infra, have[replicas:]); err != nil {
 			s.logf("%v", err) // the next check tries again
 		}
-		return have[:replicas], nil
+		return have[:replicas], true, nil
 	}
 
-	target, missing, err := s.target(d)
-	if err != nil {
-		return nil, err
-	}
 	if len(missing) > 0 && len(have) < replicas {
-		return nil, invalid("the running version uses the variables %s, which are not set for %s any more; deploy a version without them or set them again", strings.Join(missing, ", "), d.Environment)
+		return nil, false, invalid("the running version uses the variables %s, which are not set for %s any more; deploy a version without them or set them again", strings.Join(missing, ", "), d.Environment)
 	}
 	names := map[string]bool{}
 	for _, r := range have {
 		names[r.Name] = true
 	}
 	var added []strategy.Replica
-	undo := func(err error) ([]strategy.Replica, error) {
-		return nil, errors.Join(err, strategy.StopAll(ctx, infra, added))
+	undo := func(err error) ([]strategy.Replica, bool, error) {
+		return nil, false, errors.Join(err, strategy.StopAll(ctx, infra, added))
 	}
 	for index := 0; len(have)+len(added) < replicas; index++ {
 		if names[fmt.Sprintf("%s-%d", target.Name, index+1)] {
@@ -642,11 +667,11 @@ func (s *Service) scaleOnDocker(ctx context.Context, d *Deployment, have []strat
 			return undo(fmt.Errorf("replica %s is not healthy: %w", r.Name, err))
 		}
 	}
-	all := append(have, added...)
+	all = append(have, added...)
 	if err := route(all); err != nil {
 		return undo(err)
 	}
-	return all, nil
+	return all, true, nil
 }
 
 // StopEnvironment removes the running version of an environment and its route.
