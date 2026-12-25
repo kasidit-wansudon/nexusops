@@ -387,14 +387,21 @@ func firstLine(s string) string {
 	return line
 }
 
+// countActive brings the metrics up to date after something was started or
+// removed. The caller holds s.mu.
 func (s *Service) countActive() {
 	n := 0
+	inUse := map[string]bool{}
 	for _, d := range s.state.Deployments {
 		if d.Status == DeployActive {
 			n++
 		}
+		for _, r := range d.Replicas {
+			inUse[r.Name] = true
+		}
 	}
 	s.Metrics.SetActiveDeployments(float64(n))
+	s.Metrics.KeepContainers(inUse)
 }
 
 // url is the address of a deployment. Without a domain it is the address of the
@@ -686,6 +693,7 @@ func (s *Service) StopEnvironment(ctx context.Context, a Actor, project, environ
 	d.Status, d.Replicas, d.Health = DeployStopped, []strategy.Replica{}, Health{Status: HealthUnknown}
 	s.unwatch(d)
 	s.record("deploy.stopped", a.UserID, project, "stopped "+environment)
+	s.Metrics.SetDeploymentStatus(project, environment, "stopped")
 	s.countActive()
 	s.save()
 	return s.saveErr

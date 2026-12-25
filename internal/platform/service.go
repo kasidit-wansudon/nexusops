@@ -137,10 +137,15 @@ func New(cfg *config.AppConfig, opts Options) (s *Service, newAdminKey string, e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, d := range s.state.Deployments {
-		if d.Status == DeployActive {
+		switch d.Status {
+		case DeployActive:
 			s.watch(d)
+			s.Metrics.SetDeploymentStatus(d.ProjectID, d.Environment, "running")
+		case DeployFailed, DeployStopped:
+			s.Metrics.SetDeploymentStatus(d.ProjectID, d.Environment, d.Status)
 		}
 	}
+	s.countActive()
 	s.save()
 	return s, newAdminKey, s.saveErr
 }
@@ -400,6 +405,7 @@ func (s *Service) DeleteProject(ctx context.Context, a Actor, id string) error {
 		}
 	}
 	s.state.Deployments = deployments
+	s.Metrics.RemoveProject(id)
 	s.record(activity.EventProjectDeleted, a.UserID, id, "deleted the project "+id)
 	s.save()
 	return s.saveErr

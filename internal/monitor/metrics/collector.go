@@ -24,6 +24,7 @@ type Collector struct {
 
 	mu             sync.RWMutex
 	metricSnapshot map[string]float64
+	containers     map[string]bool // names with metrics
 }
 
 // NewCollector creates a new Collector with all Prometheus metrics registered
@@ -120,6 +121,7 @@ func NewCollector() *Collector {
 		containerCPU:        containerCPU,
 		containerMemory:     containerMemory,
 		metricSnapshot:      make(map[string]float64),
+		containers:          make(map[string]bool),
 	}
 }
 
@@ -162,7 +164,8 @@ func (c *Collector) SetActiveDeployments(count float64) {
 
 // SetDeploymentStatus sets the status gauge for a specific project/environment
 // combination. The status string is stored as a label; the gauge value encodes
-// the state: "running" = 1, "stopped" = 0, "failed" = -1.
+// the state: "running" = 1, "stopped" = 0, "failed" = -1. There is one status at a
+// time, so the one of before is removed.
 func (c *Collector) SetDeploymentStatus(project, env, status string) {
 	var value float64
 	switch status {
@@ -175,11 +178,17 @@ func (c *Collector) SetDeploymentStatus(project, env, status string) {
 	default:
 		value = 0
 	}
+	c.deploymentStatus.DeletePartialMatch(prometheus.Labels{"project": project, "environment": env})
 	c.deploymentStatus.WithLabelValues(project, env, status).Set(value)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.metricSnapshot["deployment_status_"+project+"_"+env] = value
+}
+
+// RemoveProject forgets the deployments of a project that has been deleted.
+func (c *Collector) RemoveProject(project string) {
+	c.deploymentStatus.DeletePartialMatch(prometheus.Labels{"project": project})
 }
 
 // SetContainerMetrics sets the current CPU and memory usage for a container.
@@ -192,6 +201,33 @@ func (c *Collector) SetContainerMetrics(containerID string, cpu, memory float64)
 	defer c.mu.Unlock()
 	c.metricSnapshot["container_cpu_"+containerID] = cpu
 	c.metricSnapshot["container_memory_"+containerID] = memory
+	c.containers[containerID] = true
+}
+
+// KeepContainers removes the metrics of all containers that are not in the list.
+func (c *Collector) KeepContainers(inUse map[string]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name := range c.containers {
+		if !inUse[name] {
+			c.removeContainer(name)
+		}
+	}
+}
+
+// RemoveContainer removes the metrics of a container that does not run.
+func (c *Collector) RemoveContainer(containerID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removeContainer(containerID)
+}
+
+func (c *Collector) removeContainer(name string) {
+	c.containerCPU.DeleteLabelValues(name)
+	c.containerMemory.DeleteLabelValues(name)
+	delete(c.metricSnapshot, "container_cpu_"+name)
+	delete(c.metricSnapshot, "container_memory_"+name)
+	delete(c.containers, name)
 }
 
 // Handler returns an http.Handler that exposes all registered Prometheus

@@ -118,7 +118,13 @@ func (a *server) measure(c *gin.Context) {
 	if path == "" {
 		path = "unknown" // otherwise every wrong address would become a metric
 	}
-	a.Metrics.RecordHTTPRequest(c.Request.Method, path, strconv.Itoa(c.Writer.Status()), time.Since(start).Seconds())
+	method := c.Request.Method
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+	default:
+		method = "other" // anybody can make up more of them
+	}
+	a.Metrics.RecordHTTPRequest(method, path, strconv.Itoa(c.Writer.Status()), time.Since(start).Seconds())
 }
 
 // cors lets the dashboard, and no other site, read the answers.

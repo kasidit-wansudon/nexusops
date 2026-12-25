@@ -676,3 +676,56 @@ func TestAdminKeyOfTheSettingsDoesNotExpire(t *testing.T) {
 	i.start()
 	assert.Equal(t, 200, i.admins("GET", "/api/v1/me", nil, nil))
 }
+
+func (i *installation) metrics(name string) []string {
+	resp, err := http.Get(i.server.URL + "/metrics")
+	require.NoError(i.t, err)
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	var found []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, name) {
+			found = append(found, strings.TrimPrefix(line, name))
+		}
+	}
+	return found
+}
+
+func TestMetricsShowWhatThereIs(t *testing.T) {
+	const status, memory, active = "nexusops_deployment_status", "nexusops_container_memory_usage_bytes", "nexusops_deployments_active_total"
+	i := install(t)
+	i.project("shop")
+	one := with(spec, "replicas", 1)
+	require.Equal(t, platform.DeployActive, i.deploy("shop", with(one, "image", "app:1")).Status)
+	i.service.Check(context.Background())
+	require.Equal(t, platform.DeployFailed, i.deploy("shop", with(one, "image", "broken:2")).Status)
+	assert.Equal(t, []string{`{environment="production",project="shop",status="failed"} -1`}, i.metrics(status))
+	require.Equal(t, platform.DeployActive, i.deploy("shop", with(one, "image", "app:3")).Status)
+	assert.Equal(t, []string{`{environment="production",project="shop",status="running"} 1`}, i.metrics(status))
+	i.service.Check(context.Background())
+	assert.Equal(t, []string{`{container_id="nexusops-shop-v3-1"} 1.048576e+06`}, i.metrics(memory))
+	i.docker.Crash("app:3")
+	i.service.Check(context.Background())
+	assert.Empty(t, i.metrics(memory))
+	i.docker.Restart("app:3")
+
+	i.stop()
+	i.start()
+	assert.Equal(t, []string{" 1"}, i.metrics(active))
+	assert.Len(t, i.metrics(status), 1)
+
+	require.Equal(t, 204, i.admins("DELETE", "/api/v1/projects/shop/environments/production", nil, nil))
+	assert.Equal(t, []string{" 0"}, i.metrics(active))
+	assert.Empty(t, i.metrics(memory))
+	assert.Equal(t, []string{`{environment="production",project="shop",status="stopped"} 0`}, i.metrics(status))
+	require.Equal(t, 204, i.admins("DELETE", "/api/v1/projects/shop", nil, nil))
+	assert.Empty(t, i.metrics(status))
+
+	for n := range 20 {
+		req, _ := http.NewRequest(fmt.Sprintf("X%d", n), i.server.URL+"/", nil)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+	}
+	assert.Equal(t, []string{`{method="other",path="unknown",status="404"} 20`}, i.metrics("nexusops_http_requests_total")[len(i.metrics("nexusops_http_requests_total"))-1:])
+}

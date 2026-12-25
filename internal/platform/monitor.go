@@ -147,6 +147,12 @@ func (s *Service) Check(ctx context.Context) {
 
 	s.mu.Lock()
 	s.dockerErr = dockerErr
+	for id, last := range s.readUpTo {
+		// Reading starts ten minutes back when nothing is known.
+		if time.Since(last) > 10*time.Minute {
+			delete(s.readUpTo, id)
+		}
+	}
 	var list []*Deployment
 	var expired []*Deployment
 	for _, d := range s.state.Deployments {
@@ -194,6 +200,7 @@ func (s *Service) Check(ctx context.Context) {
 func (s *Service) checkDeployment(ctx context.Context, d *Deployment) {
 	health := Health{Status: HealthDown}
 	replicas := d.Replicas
+	usage := map[string][2]float64{} // name of a replica -> CPU and memory
 	var problem string
 	if d.Spec.Provider == "kubernetes" {
 		if s.onK8s == nil {
@@ -224,7 +231,7 @@ func (s *Service) checkDeployment(ctx context.Context, d *Deployment) {
 			if cpu, memory, err := s.onDocker.Usage(ctx, *r); err == nil {
 				health.CPU += cpu
 				health.Memory += memory
-				s.Metrics.SetContainerMetrics(r.Name, cpu, memory)
+				usage[r.Name] = [2]float64{cpu, memory}
 			}
 		}
 	}
@@ -251,6 +258,13 @@ func (s *Service) checkDeployment(ctx context.Context, d *Deployment) {
 		// in the meantime: then this says nothing about what runs now.
 		if live.Spec.Replicas != d.Spec.Replicas || !sameReplicas(live.Replicas, replicas) {
 			continue
+		}
+		for _, r := range replicas {
+			if u, ok := usage[r.Name]; ok {
+				s.Metrics.SetContainerMetrics(r.Name, u[0], u[1])
+			} else {
+				s.Metrics.RemoveContainer(r.Name)
+			}
 		}
 		changed := live.Health.Status != health.Status
 		live.Health, live.Replicas = health, replicas
