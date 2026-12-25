@@ -438,3 +438,22 @@ func TestWebhookWithoutSecretIsRefused(t *testing.T) {
 		t.Errorf("GitLab: got %v", err)
 	}
 }
+
+// GitLab sends no commits when a branch is reset to an earlier one.
+func TestGitLabPushWithoutNewCommits(t *testing.T) {
+	for payload, want := range map[string]string{
+		`{"ref":"refs/heads/main","after":"abc123","checkout_sha":"abc123","commits":[]}`:                               "abc123",
+		`{"ref":"refs/heads/main","after":"0000000000000000000000000000000000000000","checkout_sha":null,"commits":[]}`: "",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
+		req.Header.Set("X-Gitlab-Token", "secret")
+		req.Header.Set("X-Gitlab-Event", "Push Hook")
+		event, err := ParseGitLabWebhook(req, "secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.CommitHash != want {
+			t.Errorf("commit = %q, want %q", event.CommitHash, want)
+		}
+	}
+}

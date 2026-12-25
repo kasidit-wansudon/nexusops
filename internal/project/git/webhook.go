@@ -95,8 +95,9 @@ type githubPRPayload struct {
 
 // gitlabPushPayload represents the relevant fields from a GitLab push event.
 type gitlabPushPayload struct {
-	Ref     string `json:"ref"`
-	Project struct {
+	Ref         string `json:"ref"`
+	CheckoutSHA string `json:"checkout_sha"` // head of the branch, null when it was deleted
+	Project     struct {
 		PathWithNamespace string `json:"path_with_namespace"`
 	} `json:"project"`
 	Commits []struct {
@@ -295,6 +296,10 @@ func parseGitLabPush(body []byte) (*WebhookEvent, error) {
 	} else {
 		author = payload.UserName
 		ts = time.Now().UTC()
+	}
+	// The list is empty when a branch goes back to an earlier commit.
+	if payload.CheckoutSHA != "" {
+		commitHash = payload.CheckoutSHA
 	}
 
 	return &WebhookEvent{
