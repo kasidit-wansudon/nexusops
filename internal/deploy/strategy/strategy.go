@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -55,7 +56,8 @@ type Running struct {
 type Infra interface {
 	// Start starts one replica. When it fails nothing may be left behind.
 	Start(ctx context.Context, target *DeployTarget, index int) (Replica, error)
-	// Stop removes a replica. Removing one that is gone is not an error.
+	// Stop removes a replica. Removing one that is gone is not an error. Several
+	// replicas are stopped at the same time.
 	Stop(ctx context.Context, replica Replica) error
 	// WaitHealthy returns nil once the replica is healthy, or an error when it
 	// does not become healthy in the time its health check allows.
@@ -64,11 +66,18 @@ type Infra interface {
 	Route(ctx context.Context, backends []Backend) error
 }
 
+// ErrOnlyNewServes is part of the error of a rollout that failed half way when the
+// previous version could not be started again either. The replicas returned with
+// it are those of the new version that are healthy: without them nothing would
+// serve any more.
+var ErrOnlyNewServes = errors.New("the previous version could not be started again, the healthy replicas of the new one go on")
+
 // Strategy is the contract every deployment strategy must satisfy.
 type Strategy interface {
 	// Execute replaces current, which is nil on a first deployment, by target
 	// and returns the new replicas. When it fails, the replicas it started are
-	// gone and the returned replicas are those of current.
+	// gone and the returned replicas are those of current. The one exception is
+	// ErrOnlyNewServes.
 	Execute(ctx context.Context, infra Infra, current *Running, target *DeployTarget) ([]Replica, error)
 
 	// Name returns a human-readable identifier for this strategy.
@@ -115,28 +124,47 @@ func startHealthy(ctx context.Context, infra Infra, target *DeployTarget, from, 
 	for i := from; i < to; i++ {
 		r, err := infra.Start(ctx, target, i)
 		if err != nil {
-			stopAll(ctx, infra, started)
+			_ = StopAll(ctx, infra, started)
 			return nil, fmt.Errorf("start replica %d: %w", i+1, err)
 		}
 		started = append(started, r)
 	}
 	for i, r := range started {
 		if err := infra.WaitHealthy(ctx, target, r); err != nil {
-			stopAll(ctx, infra, started)
+			_ = StopAll(ctx, infra, started)
 			return nil, fmt.Errorf("replica %d is not healthy: %w", from+i+1, err)
 		}
 	}
 	return started, nil
 }
 
-// stopAll removes replicas even when ctx has been cancelled, because it is used
-// to clean up.
-func stopAll(ctx context.Context, infra Infra, replicas []Replica) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-	defer cancel()
-	for _, r := range replicas {
-		_ = infra.Stop(ctx, r)
+// stopTimeout is how long one replica may take to stop and to be removed.
+var stopTimeout = time.Minute
+
+// Stopper removes replicas, see Infra.
+type Stopper interface {
+	Stop(ctx context.Context, replica Replica) error
+}
+
+// StopAll removes replicas, all at the same time because each of them may take a
+// while to end. It goes on when ctx has been cancelled, because it is used to
+// clean up. The error names the replicas that are still there.
+func StopAll(ctx context.Context, infra Stopper, replicas []Replica) error {
+	errs := make([]error, len(replicas))
+	var wg sync.WaitGroup
+	for i, r := range replicas {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+			defer cancel()
+			if err := infra.Stop(ctx, r); err != nil {
+				errs[i] = fmt.Errorf("replica %s could not be removed: %w", r.Name, err)
+			}
+		}()
 	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func pause(ctx context.Context, d time.Duration) error {
@@ -203,7 +231,7 @@ func (r *RollingUpdate) Execute(ctx context.Context, infra Infra, current *Runni
 		if err := infra.Route(ctx, evenly(old[leaving:], fresh)); err != nil {
 			return r.restore(ctx, infra, current, old, fresh, fmt.Errorf("switch traffic: %w", err))
 		}
-		stopAll(ctx, infra, old[:leaving])
+		_ = StopAll(ctx, infra, old[:leaving])
 		old = old[leaving:]
 	}
 	return fresh, nil
@@ -212,7 +240,7 @@ func (r *RollingUpdate) Execute(ctx context.Context, infra Infra, current *Runni
 // restore brings the previous version back to its full size after a failure.
 func (r *RollingUpdate) restore(ctx context.Context, infra Infra, current *Running, old, fresh []Replica, cause error) ([]Replica, error) {
 	if current == nil {
-		stopAll(ctx, infra, fresh)
+		_ = StopAll(ctx, infra, fresh)
 		return nil, cause
 	}
 	ctx = context.WithoutCancel(ctx)
@@ -228,12 +256,15 @@ func (r *RollingUpdate) restore(ctx context.Context, infra Infra, current *Runni
 		}
 		kept = append(kept, replica)
 	}
+	if len(kept) == 0 && len(fresh) > 0 {
+		return fresh, errors.Join(cause, ErrOnlyNewServes)
+	}
 	if len(fresh) > 0 {
 		if err := infra.Route(ctx, evenly(kept)); err != nil {
 			cause = errors.Join(cause, fmt.Errorf("switch traffic back: %w", err))
 		}
 	}
-	stopAll(ctx, infra, fresh)
+	_ = StopAll(ctx, infra, fresh)
 	return kept, cause
 }
 
@@ -281,12 +312,12 @@ func (bg *BlueGreen) Execute(ctx context.Context, infra Infra, current *Running,
 		if len(old) > 0 {
 			_ = infra.Route(context.WithoutCancel(ctx), evenly(old))
 		}
-		stopAll(ctx, infra, fresh)
+		_ = StopAll(ctx, infra, fresh)
 		return old, fmt.Errorf("switch traffic: %w", err)
 	}
 	if len(old) > 0 {
 		_ = pause(ctx, bg.SwapDelay)
-		stopAll(ctx, infra, old)
+		_ = StopAll(ctx, infra, old)
 	}
 	return fresh, nil
 }
@@ -328,7 +359,7 @@ func (c *Canary) Execute(ctx context.Context, infra Infra, current *Running, tar
 			return nil, err
 		}
 		if err := infra.Route(ctx, evenly(fresh)); err != nil {
-			stopAll(ctx, infra, fresh)
+			_ = StopAll(ctx, infra, fresh)
 			return nil, fmt.Errorf("switch traffic: %w", err)
 		}
 		return fresh, nil
@@ -340,7 +371,7 @@ func (c *Canary) Execute(ctx context.Context, infra Infra, current *Running, tar
 		if routeErr := infra.Route(context.WithoutCancel(ctx), evenly(old)); routeErr != nil {
 			err = errors.Join(err, fmt.Errorf("switch traffic back: %w", routeErr))
 		}
-		stopAll(ctx, infra, fresh)
+		_ = StopAll(ctx, infra, fresh)
 		return old, err
 	}
 
@@ -367,7 +398,7 @@ func (c *Canary) Execute(ctx context.Context, infra Infra, current *Running, tar
 			}
 		}
 	}
-	stopAll(ctx, infra, old)
+	_ = StopAll(ctx, infra, old)
 	return fresh, nil
 }
 
