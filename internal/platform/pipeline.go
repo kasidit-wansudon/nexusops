@@ -242,7 +242,7 @@ func (s *Service) startBuild(b *waitingBuild) {
 }
 
 // release ends the work on an environment and goes on with what has waited for
-// it. The caller holds s.mu and saves.
+// it. The caller holds s.mu.
 func (s *Service) release(project, environment string) {
 	key := project + "/" + environment
 	delete(s.busy, key)
@@ -252,6 +252,9 @@ func (s *Service) release(project, environment string) {
 	next, closing := s.waiting[key], s.closing[key]
 	delete(s.waiting, key)
 	delete(s.closing, key)
+	if next != nil {
+		defer s.save()
+	}
 	if next != nil && !next.run.closed {
 		s.startBuild(next)
 		return

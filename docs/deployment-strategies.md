@@ -13,7 +13,8 @@ One by one: start a new container, wait until it is healthy, add it to the route
 Needs room for one more container. For a while both versions answer.
 
 If a later container fails, the old ones that are already gone are started again. Those get the
-variables of this moment.
+variables of this moment. When not a single old one can be started, for example because the disk is
+full, the healthy new ones stay: the new version is then active, degraded and shows the error.
 
 ## blue-green
 

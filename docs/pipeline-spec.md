@@ -111,7 +111,9 @@ container has `interval` x `retries` to get there. Without the section the path 
 
 **env** and the variables of the environment are given to the containers; for the same name the
 variable of the environment wins. `${NAME}` is replaced by such a variable, and a deployment that
-uses one that is not set is refused.
+uses one that is not set is refused. A preview is an environment of its own: a file with `${NAME}`
+gets none until the variable is set for `pr-<number>` (`nexusctl env set -e pr-7 NAME=VALUE`) and the
+run is started again.
 
 **resources** are the upper limits.
 

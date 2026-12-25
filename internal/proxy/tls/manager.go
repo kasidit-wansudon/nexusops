@@ -135,7 +135,8 @@ func (m *Manager) certificate(domain string) *tls.Certificate {
 	m.mu.RLock()
 	cert, seen := m.certs[domain], m.stamps[domain]
 	m.mu.RUnlock()
-	if cert != nil && (seen == stamp || stamp == "") && !(selfMade(cert) && expired(cert)) {
+	renew := cert != nil && selfMade(cert) && expired(cert)
+	if cert != nil && !renew && (seen == stamp || stamp == "") {
 		return cert
 	}
 	if stamp == "" {
