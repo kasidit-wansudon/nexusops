@@ -108,6 +108,9 @@ func (a *app) pipelineCmd() *cobra.Command {
 			if r.Image != "" {
 				fmt.Fprintf(out, "Image: %s\n", r.Image)
 			}
+			if r.WaitsFor != "" {
+				fmt.Fprintf(out, "Waits for the end of the rollout in %s\n", r.WaitsFor)
+			}
 			fmt.Fprintln(out)
 			rows := [][]any{}
 			for _, s := range r.Steps {
