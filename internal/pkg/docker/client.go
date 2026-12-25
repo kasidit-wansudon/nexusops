@@ -11,6 +11,7 @@ import (
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/volume"
@@ -446,9 +447,12 @@ func (d *DockerClient) RemoveContainer(ctx context.Context, id string, force boo
 	return nil
 }
 
-// ListContainers returns information about all containers (running and stopped).
-func (d *DockerClient) ListContainers(ctx context.Context) ([]ContainerInfo, error) {
-	containers, err := d.cli.ContainerList(ctx, container.ListOptions{All: true})
+// ListContainers returns information about all containers with a label, running
+// and stopped.
+func (d *DockerClient) ListContainers(ctx context.Context, label string) ([]ContainerInfo, error) {
+	containers, err := d.cli.ContainerList(ctx, container.ListOptions{
+		All: true, Filters: filters.NewArgs(filters.Arg("label", label)),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("docker: listing containers: %w", err)
 	}
@@ -473,7 +477,7 @@ func (d *DockerClient) ListContainers(ctx context.Context) ([]ContainerInfo, err
 		}
 
 		infos = append(infos, ContainerInfo{
-			ID:      c.ID[:12],
+			ID:      c.ID,
 			Name:    name,
 			Image:   c.Image,
 			State:   c.State,

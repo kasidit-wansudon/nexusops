@@ -24,7 +24,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
@@ -49,6 +51,12 @@ type Container struct {
 	done     chan struct{}
 	stdout   []byte
 	stderr   []byte
+	lines    []logLine // output of a web server
+}
+
+type logLine struct {
+	at   time.Time
+	text string
 }
 
 // Daemon is the stand-in.
@@ -56,6 +64,7 @@ type Daemon struct {
 	t      testing.TB
 	server *httptest.Server
 
+	hook       atomic.Pointer[func(action, image string) error]
 	mu         sync.Mutex
 	next       int
 	containers map[string]*Container
@@ -115,6 +124,37 @@ func (d *Daemon) Containers() []string {
 	return images
 }
 
+// Names returns the names of all running containers, sorted.
+func (d *Daemon) Names() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	names := []string{}
+	for _, c := range d.containers {
+		if c.Running {
+			names = append(names, c.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// Before calls hook before every request about a container, with the action
+// (create, start, stop, remove, stats, logs, json) and the image. The hook may
+// wait, as a slow Docker does; an error makes the request fail.
+func (d *Daemon) Before(hook func(action, image string) error) { d.hook.Store(&hook) }
+
+func (d *Daemon) before(w http.ResponseWriter, action, image string) bool {
+	hook := d.hook.Load()
+	if hook == nil {
+		return true
+	}
+	if err := (*hook)(action, image); err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	return true
+}
+
 // AddImage makes an image exist on this host, as if it had been built here.
 func (d *Daemon) AddImage(name string) {
 	d.mu.Lock()
@@ -152,6 +192,25 @@ func (d *Daemon) Crash(image string) {
 	}
 }
 
+// Restart starts the ended containers of an image again, as Docker does with
+// those that have a restart policy.
+func (d *Daemon) Restart(image string) {
+	d.mu.Lock()
+	var ended []*Container
+	for _, c := range d.containers {
+		if c.Config.Image == image && !c.Running {
+			c.done = make(chan struct{})
+			ended = append(ended, c)
+		}
+	}
+	d.mu.Unlock()
+	for _, c := range ended {
+		if err := d.start(c); err != nil {
+			d.t.Errorf("restart of %s: %v", c.Name, err)
+		}
+	}
+}
+
 func (d *Daemon) handle(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/v1.") {
@@ -174,6 +233,8 @@ func (d *Daemon) handle(w http.ResponseWriter, r *http.Request) {
 		d.handleNetworks(w, r, parts)
 	case parts[0] == "containers" && len(parts) == 2 && parts[1] == "create":
 		d.create(w, r)
+	case parts[0] == "containers" && len(parts) == 2 && parts[1] == "json":
+		d.list(w)
 	case parts[0] == "containers" && len(parts) >= 2:
 		d.mu.Lock()
 		c := d.containers[parts[1]]
@@ -186,7 +247,13 @@ func (d *Daemon) handle(w http.ResponseWriter, r *http.Request) {
 		if len(parts) > 2 {
 			action = parts[2]
 		}
-		d.handleContainer(w, r, c, action)
+		called := action
+		if r.Method == http.MethodDelete {
+			called = "remove"
+		}
+		if d.before(w, called, c.Config.Image) {
+			d.handleContainer(w, r, c, action)
+		}
 	default:
 		fail(w, http.StatusNotImplemented, "not part of the stand-in: "+r.Method+" "+path)
 	}
@@ -297,6 +364,9 @@ func (d *Daemon) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !d.before(w, "create", req.Image) {
+		return
+	}
 	name := r.URL.Query().Get("name")
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -315,6 +385,18 @@ func (d *Daemon) create(w http.ResponseWriter, r *http.Request) {
 	d.containers[c.ID] = c
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(map[string]string{"Id": c.ID})
+}
+
+func (d *Daemon) list(w http.ResponseWriter) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	list := []map[string]any{}
+	for _, c := range d.containers {
+		list = append(list, map[string]any{
+			"Id": c.ID, "Names": []string{"/" + c.Name}, "Image": c.Config.Image, "Labels": c.Config.Labels,
+		})
+	}
+	json.NewEncoder(w).Encode(list)
 }
 
 // local maps a path inside the container to a path on this machine.
@@ -382,7 +464,7 @@ func (d *Daemon) start(c *Container) error {
 	}))
 	u, _ := url.Parse(c.server.URL)
 	c.hostPort = u.Port()
-	c.stdout = []byte("INFO listening\nERROR first request failed\n")
+	c.lines = append(c.lines, logLine{time.Now(), "INFO listening"}, logLine{time.Now(), "ERROR first request failed"})
 	return nil
 }
 
@@ -452,22 +534,33 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request, c *Cont
 		// Interactive output is not needed: send it once the process has ended.
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
+		d.mu.Lock()
+		done := c.done
+		d.mu.Unlock()
 		if c.server == nil {
 			select {
-			case <-c.done:
+			case <-done:
 			case <-r.Context().Done():
 				return
 			}
 		}
 		d.mu.Lock()
 		out, errOut := c.stdout, c.stderr
+		for _, line := range c.lines {
+			if !line.at.Before(unixTime(r.URL.Query().Get("since"))) {
+				if r.URL.Query().Get("timestamps") == "1" {
+					out = append(out, line.at.UTC().Format(time.RFC3339Nano+" ")...)
+				}
+				out = append(out, line.text+"\n"...)
+			}
+		}
 		d.mu.Unlock()
 		stdcopy.NewStdWriter(w, stdcopy.Stdout).Write(out)
 		stdcopy.NewStdWriter(w, stdcopy.Stderr).Write(errOut)
 		w.(http.Flusher).Flush()
 		if c.server != nil && r.URL.Query().Get("follow") == "1" {
 			select {
-			case <-c.done:
+			case <-done:
 			case <-r.Context().Done():
 			}
 		}
@@ -503,6 +596,15 @@ func (d *Daemon) handleContainer(w http.ResponseWriter, r *http.Request, c *Cont
 	default:
 		fail(w, http.StatusNotImplemented, "not part of the stand-in: "+action)
 	}
+}
+
+// unixTime reads "<seconds>[.<nanoseconds>]", the form in which the client sends
+// times.
+func unixTime(v string) time.Time {
+	seconds, nanos, _ := strings.Cut(v, ".")
+	sec, _ := strconv.ParseInt(seconds, 10, 64)
+	nsec, _ := strconv.ParseInt((nanos + "000000000")[:9], 10, 64)
+	return time.Unix(sec, nsec)
 }
 
 func (d *Daemon) copyOut(w http.ResponseWriter, r *http.Request, c *Container) {
