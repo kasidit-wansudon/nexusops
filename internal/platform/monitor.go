@@ -172,6 +172,9 @@ func (s *Service) Check(ctx context.Context) {
 	}
 	wg.Wait()
 	s.syncRoutes(ctx)
+	if dockerErr == nil {
+		s.removeLeftovers(ctx)
+	}
 	s.Sessions.Cleanup()
 }
 
@@ -233,6 +236,11 @@ func (s *Service) checkDeployment(ctx context.Context, d *Deployment) {
 		if live.ID != d.ID || live.Status != DeployActive || s.busy[d.ProjectID+"/"+d.Environment] {
 			continue
 		}
+		// A rollout or a change of the number of replicas may have come and gone
+		// in the meantime: then this says nothing about what runs now.
+		if live.Spec.Replicas != d.Spec.Replicas || !sameReplicas(live.Replicas, replicas) {
+			continue
+		}
 		changed := live.Health.Status != health.Status
 		live.Health, live.Replicas = health, replicas
 		if live.Spec.Provider == "docker" {
@@ -243,6 +251,76 @@ func (s *Service) checkDeployment(ctx context.Context, d *Deployment) {
 			s.publish(live.ProjectID, "deploy.health")
 		}
 	}
+}
+
+// removeLeftovers removes the containers of deployments that no longer have them:
+// the server was killed in the middle of a rollout, or Docker could not remove
+// them at the time. Containers of deployments this server does not know are not
+// its business.
+func (s *Service) removeLeftovers(ctx context.Context) {
+	if s.onDocker == nil {
+		return
+	}
+	owned, err := s.onDocker.Owned(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logf("looking for forgotten containers: %v", err)
+		}
+		return
+	}
+	s.mu.Lock()
+	deployments, used := map[string]*Deployment{}, map[string]bool{}
+	for _, d := range s.state.Deployments {
+		deployments[d.ID] = d
+		for _, r := range d.Replicas {
+			used[r.ID] = true
+		}
+	}
+	var forgotten []strategy.Replica
+	for _, c := range owned {
+		d := deployments[c.Deployment]
+		if d != nil && !used[c.ID] && !s.busy[d.ProjectID+"/"+d.Environment] {
+			forgotten = append(forgotten, c.Replica)
+			s.logf("container %s is not in use any more and is removed", c.Name)
+		}
+	}
+	s.mu.Unlock()
+	if err := strategy.StopAll(ctx, s.onDocker, forgotten); err != nil {
+		s.logf("%v", err) // the next check tries again
+	}
+}
+
+// resume brings the versions back to their full size whose replacement was
+// interrupted by a crash. What the new version has left is removed by the next
+// check.
+func (s *Service) resume() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, halted := range s.halted {
+		d := s.active(halted.ProjectID, halted.Environment)
+		key := halted.ProjectID + "/" + halted.Environment
+		if d == nil || d.Spec.Provider != "docker" || s.onDocker == nil || s.busy[key] {
+			continue
+		}
+		s.busy[key] = true
+		have := append([]strategy.Replica{}, d.Replicas...)
+		s.work.Add(1)
+		go func() {
+			defer s.work.Done()
+			replicas, err := s.scaleOnDocker(s.ctx, d, have, d.Spec.Replicas)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if err != nil {
+				s.logf("v%d of %s could not be completed after the interrupted deployment: %v", d.Version, key, err)
+			} else {
+				d.Replicas = replicas
+				s.watch(d)
+			}
+			s.release(d.ProjectID, d.Environment)
+			s.save()
+		}()
+	}
+	s.halted = nil
 }
 
 func (s *Service) followPods(ctx context.Context, d *Deployment) {
@@ -275,7 +353,8 @@ func (s *Service) syncRoutes(ctx context.Context) {
 	s.mu.Lock()
 	routes := []Route{}
 	for _, d := range s.state.Deployments {
-		if d.Status != DeployActive || d.Spec.Provider != "docker" {
+		// The proxy refuses the whole list when one route leads nowhere.
+		if d.Status != DeployActive || d.Spec.Provider != "docker" || len(d.Replicas) == 0 {
 			continue
 		}
 		name := subdomain(d.ProjectID, d.Environment)

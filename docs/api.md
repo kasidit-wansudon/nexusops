@@ -50,6 +50,9 @@ All of the following start with `/api/v1`.
 | `GET /notifications` | project.read |
 | `PUT /notifications`, `POST /notifications/test` | settings.manage |
 
+`GET /deployments` returns the newest first, 100 of them or `limit`, and always those that are active
+or in progress.
+
 The streams are server-sent events. The one of a pipeline ends with `event: end` and the final
 state.
 

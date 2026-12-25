@@ -112,6 +112,35 @@ func (d *Deployer) Stop(ctx context.Context, r strategy.Replica) error {
 	return nil
 }
 
+// DeploymentLabel is the label that says to which deployment a container belongs.
+const DeploymentLabel = "nexusops.deployment"
+
+// Owned is a container that a deployment has started.
+type Owned struct {
+	strategy.Replica
+	Deployment string
+}
+
+// Owned lists the containers of all deployments, running or not.
+func (d *Deployer) Owned(ctx context.Context) ([]Owned, error) {
+	containers, err := d.client.ListContainers(ctx, DeploymentLabel)
+	if err != nil {
+		return nil, err
+	}
+	list := make([]Owned, 0, len(containers))
+	for _, c := range containers {
+		list = append(list, Owned{Replica: strategy.Replica{ID: c.ID, Name: c.Name}, Deployment: c.Labels[DeploymentLabel]})
+	}
+	return list, nil
+}
+
+// Gone reports whether the container of a replica does not exist any more. A
+// container that has only ended is not gone.
+func (d *Deployer) Gone(ctx context.Context, r strategy.Replica) bool {
+	_, err := d.client.Inspect(ctx, r.ID)
+	return err != nil && pkgdocker.IsNotFound(err)
+}
+
 // Address returns where a running replica can be reached. A published port
 // changes when Docker restarts the container.
 func (d *Deployer) Address(ctx context.Context, r strategy.Replica, port int) (string, error) {

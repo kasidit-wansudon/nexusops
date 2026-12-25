@@ -96,10 +96,14 @@ func (s *Service) load() error {
 		if !r.Ended() {
 			r.Status, r.Error, r.FinishedAt = runner.StatusFailed, "the server was stopped during this run", &now
 		}
+		if r.WaitsFor != "" {
+			r.WaitsFor, r.Error = "", "the image was built but not deployed: the server was stopped before"
+		}
 	}
 	for _, d := range s.state.Deployments {
 		if d.Status == DeployRunning {
 			d.Status, d.Error, d.FinishedAt = DeployFailed, "the server was stopped during this deployment", &now
+			s.halted = append(s.halted, d)
 		}
 	}
 	return nil

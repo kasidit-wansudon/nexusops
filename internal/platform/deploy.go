@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/docker/go-units"
 
+	dockerdeploy "github.com/kasidit-wansudon/nexusops/internal/deploy/docker"
 	k8sdeploy "github.com/kasidit-wansudon/nexusops/internal/deploy/kubernetes"
 	"github.com/kasidit-wansudon/nexusops/internal/deploy/strategy"
 	projectconfig "github.com/kasidit-wansudon/nexusops/internal/project/config"
@@ -150,28 +152,28 @@ func subdomain(project, environment string) string {
 	return project + "-" + environment
 }
 
+var reference = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
 // target describes the replicas of a deployment. The variables are those of
-// this moment.
-func (s *Service) target(d *Deployment) (*strategy.DeployTarget, error) {
+// this moment; missing names those that are used but not set any more, their
+// values are empty.
+func (s *Service) target(d *Deployment) (target *strategy.DeployTarget, missing []string, err error) {
 	values, err := s.vars.Export(d.ProjectID, d.Environment)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	env := map[string]string{}
-	var missing []string
 	for name, value := range d.Spec.Env {
-		env[name] = os.Expand(value, func(ref string) string {
+		env[name] = reference.ReplaceAllStringFunc(value, func(ref string) string {
+			ref = ref[2 : len(ref)-1]
 			v, ok := values[ref]
-			if !ok {
+			if !ok && !slices.Contains(missing, ref) {
 				missing = append(missing, ref)
 			}
 			return v
 		})
 	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		return nil, invalid("the variables %s are used in deploy.env but not set for %s", strings.Join(missing, ", "), d.Environment)
-	}
+	sort.Strings(missing)
 	for name, value := range values {
 		env[name] = value
 	}
@@ -188,10 +190,10 @@ func (s *Service) target(d *Deployment) (*strategy.DeployTarget, error) {
 		NanoCPUs: cpu, MemoryBytes: memory,
 		Labels: map[string]string{
 			"nexusops.project": d.ProjectID, "nexusops.environment": d.Environment,
-			"nexusops.version": strconv.Itoa(d.Version),
+			"nexusops.version": strconv.Itoa(d.Version), dockerdeploy.DeploymentLabel: d.ID,
 		},
 		HealthCheck: strategy.HealthCheck{Path: d.Spec.HealthPath, Interval: interval, Timeout: timeout, Retries: d.Spec.HealthRetries},
-	}, nil
+	}, missing, nil
 }
 
 // active returns the deployment that serves an environment. The caller holds s.mu.
@@ -220,6 +222,11 @@ func (s *Service) Deploy(a Actor, project string, req DeployRequest) (*Deploymen
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.deploy(a, project, req)
+}
+
+// deploy does the work of Deploy. The caller holds s.mu.
+func (s *Service) deploy(a Actor, project string, req DeployRequest) (*Deployment, error) {
 	if s.state.Projects[project] == nil {
 		return nil, notFound("project", project)
 	}
@@ -261,9 +268,12 @@ func (s *Service) Deploy(a Actor, project string, req DeployRequest) (*Deploymen
 		RunID: req.runID, RollbackOf: req.rollbackOf, ExpiresAt: req.expiresAt,
 		Replicas: []strategy.Replica{}, Health: Health{Status: HealthUnknown}, StartedAt: time.Now(),
 	}
-	target, err := s.target(d)
+	target, missing, err := s.target(d)
 	if err != nil {
 		return nil, err
+	}
+	if len(missing) > 0 {
+		return nil, invalid("the variables %s are used in deploy.env but not set for %s", strings.Join(missing, ", "), d.Environment)
 	}
 	s.state.Deployments = append(s.state.Deployments, d)
 	s.busy[key] = true
@@ -333,17 +343,20 @@ func (s *Service) rollOut(d, previous *Deployment, target *strategy.DeployTarget
 	defer s.mu.Unlock()
 	now := time.Now()
 	d.FinishedAt = &now
-	delete(s.busy, d.ProjectID+"/"+d.Environment)
 	seconds := now.Sub(d.StartedAt).Seconds()
+	// With this error the new version is all that is left to serve.
+	halfway := errors.Is(err, strategy.ErrOnlyNewServes)
 	if err != nil {
-		d.Status, d.Error = DeployFailed, err.Error()
+		d.Error = err.Error()
+		s.logf("deployment %s of %s/%s failed after %.0fs: %v", d.ID, d.ProjectID, d.Environment, seconds, err)
+	}
+	if err != nil && !halfway {
+		d.Status = DeployFailed
 		if previous != nil {
 			previous.Replicas = replicas // some may have been started again
 			s.watch(previous)
 		}
 		s.record(activity.EventDeployFailed, d.DeployedBy, d.ProjectID, fmt.Sprintf("deployment of v%d to %s failed: %s", d.Version, d.Environment, firstLine(d.Error)))
-		s.notifyDeployment(d)
-		s.logf("deployment %s of %s/%s failed after %.0fs: %v", d.ID, d.ProjectID, d.Environment, seconds, err)
 	} else {
 		if previous != nil {
 			previous.Status, previous.Replicas = DeploySuperseded, []strategy.Replica{}
@@ -356,11 +369,16 @@ func (s *Service) rollOut(d, previous *Deployment, target *strategy.DeployTarget
 		if d.RollbackOf != "" {
 			kind, text = activity.EventRollbackCompleted, "rolled back with v%d in %s"
 		}
+		if halfway {
+			d.Health = Health{Status: HealthDegraded, Ready: len(replicas), CheckedAt: &now}
+			kind, text = activity.EventDeployFailed, "deployment of v%d to %s failed half way, but the old version could not be started again"
+		}
 		s.record(kind, d.DeployedBy, d.ProjectID, fmt.Sprintf(text, d.Version, d.Environment))
-		s.notifyDeployment(d)
 	}
-	s.Metrics.SetDeploymentStatus(d.ProjectID, d.Environment, map[bool]string{true: "running", false: "failed"}[err == nil])
+	s.notifyDeployment(d)
+	s.Metrics.SetDeploymentStatus(d.ProjectID, d.Environment, map[bool]string{true: "running", false: "failed"}[d.Status == DeployActive])
 	s.countActive()
+	s.release(d.ProjectID, d.Environment)
 	s.save()
 }
 
@@ -396,12 +414,15 @@ func (s *Service) url(d *Deployment) string {
 
 func (s *Service) rollOutOnDocker(d, previous *Deployment, target *strategy.DeployTarget) ([]strategy.Replica, error) {
 	var running *strategy.Running
+	var missing []string
 	if previous != nil {
-		old, err := s.target(previous)
+		// The new version may use other variables than the old one, which is only
+		// started again when something fails.
+		old, notSet, err := s.target(previous)
 		if err != nil {
 			return previous.Replicas, err
 		}
-		running = &strategy.Running{Target: old, Replicas: previous.Replicas}
+		running, missing = &strategy.Running{Target: old, Replicas: previous.Replicas}, notSet
 	}
 	how, err := strategy.New(d.Spec.Strategy)
 	if err != nil {
@@ -410,7 +431,17 @@ func (s *Service) rollOutOnDocker(d, previous *Deployment, target *strategy.Depl
 	if canary, ok := how.(*strategy.Canary); ok {
 		canary.Interval = s.cfg.CanaryInterval
 	}
-	return how.Execute(s.ctx, s.onDocker.Infra(s.router(d)), running, target)
+	replicas, err := how.Execute(s.ctx, s.onDocker.Infra(s.router(d)), running, target)
+	if err != nil && len(missing) > 0 && !errors.Is(err, strategy.ErrOnlyNewServes) && !sameReplicas(replicas, running.Replicas) {
+		err = errors.Join(err, fmt.Errorf("the previous version was started again without the variables %s, which are not set any more", strings.Join(missing, ", ")))
+	}
+	return replicas, err
+}
+
+// sameReplicas reports whether two lists name the same containers. Their
+// addresses may differ.
+func sameReplicas(a, b []strategy.Replica) bool {
+	return slices.EqualFunc(a, b, func(x, y strategy.Replica) bool { return x.ID == y.ID })
 }
 
 // router returns the function that switches the traffic of an environment.
@@ -449,7 +480,10 @@ func (s *Service) rollOutOnK8s(d, previous *Deployment, target *strategy.DeployT
 	if previous == nil {
 		return errors.Join(err, s.onK8s.Delete(ctx, name))
 	}
-	old, oldErr := s.target(previous)
+	old, missing, oldErr := s.target(previous)
+	if len(missing) > 0 {
+		oldErr = fmt.Errorf("the variables %s are not set any more", strings.Join(missing, ", "))
+	}
 	if oldErr == nil {
 		oldErr = s.onK8s.Deploy(ctx, old, k8sdeploy.Resources{CPU: previous.Spec.CPU, Memory: previous.Spec.Memory}, host)
 	}
@@ -525,33 +559,36 @@ func (s *Service) Scale(ctx context.Context, a Actor, project, environment strin
 		return nil, conflict("a deployment of %s is running", key)
 	}
 	s.busy[key] = true
-	target, err := s.target(d)
 	have := append([]strategy.Replica{}, d.Replicas...)
 	s.mu.Unlock()
 
-	if err == nil {
-		if d.Spec.Provider == "kubernetes" {
-			err = s.onK8s.Scale(ctx, subdomain(project, environment), replicas)
-		} else {
-			have, err = s.scaleOnDocker(ctx, d, target, have, replicas)
-		}
+	var err error
+	if d.Spec.Provider == "kubernetes" {
+		err = s.onK8s.Scale(ctx, subdomain(project, environment), replicas)
+	} else {
+		have, err = s.scaleOnDocker(ctx, d, have, replicas)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.busy, key)
+	defer s.release(project, environment)
 	if err != nil {
 		return nil, err
 	}
 	d.Spec.Replicas, d.Replicas = replicas, have
 	s.watch(d)
+	s.countActive()
 	s.record("deploy.scaled", a.UserID, project, fmt.Sprintf("set %s to %d replicas", environment, replicas))
 	s.save()
 	return d.clone(), s.saveErr
 }
 
-func (s *Service) scaleOnDocker(ctx context.Context, d *Deployment, target *strategy.DeployTarget, have []strategy.Replica, replicas int) ([]strategy.Replica, error) {
+func (s *Service) scaleOnDocker(ctx context.Context, d *Deployment, have []strategy.Replica, replicas int) ([]strategy.Replica, error) {
+	if s.onDocker == nil {
+		return nil, invalid("this server has no connection to Docker")
+	}
 	infra := s.onDocker.Infra(s.router(d))
+	have = slices.DeleteFunc(have, func(r strategy.Replica) bool { return s.onDocker.Gone(ctx, r) })
 	route := func(set []strategy.Replica) error {
 		backends := make([]strategy.Backend, 0, len(set))
 		for _, r := range set {
@@ -559,30 +596,31 @@ func (s *Service) scaleOnDocker(ctx context.Context, d *Deployment, target *stra
 		}
 		return infra.Route(ctx, backends)
 	}
-	cleanup := context.WithoutCancel(ctx)
 
 	if replicas < len(have) {
 		if err := route(have[:replicas]); err != nil {
 			return nil, err
 		}
-		for _, r := range have[replicas:] {
-			if err := infra.Stop(cleanup, r); err != nil {
-				s.logf("replica %s could not be removed: %v", r.Name, err)
-			}
+		if err := strategy.StopAll(ctx, infra, have[replicas:]); err != nil {
+			s.logf("%v", err) // the next check tries again
 		}
 		return have[:replicas], nil
 	}
 
+	target, missing, err := s.target(d)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 && len(have) < replicas {
+		return nil, invalid("the running version uses the variables %s, which are not set for %s any more; deploy a version without them or set them again", strings.Join(missing, ", "), d.Environment)
+	}
 	names := map[string]bool{}
 	for _, r := range have {
 		names[r.Name] = true
 	}
 	var added []strategy.Replica
 	undo := func(err error) ([]strategy.Replica, error) {
-		for _, r := range added {
-			_ = infra.Stop(cleanup, r)
-		}
-		return nil, err
+		return nil, errors.Join(err, strategy.StopAll(ctx, infra, added))
 	}
 	for index := 0; len(have)+len(added) < replicas; index++ {
 		if names[fmt.Sprintf("%s-%d", target.Name, index+1)] {
@@ -626,6 +664,8 @@ func (s *Service) StopEnvironment(ctx context.Context, a Actor, project, environ
 	var err error
 	if d.Spec.Provider == "kubernetes" {
 		err = s.onK8s.Delete(ctx, name)
+	} else if s.onDocker == nil {
+		err = invalid("this server has no connection to Docker")
 	} else {
 		if s.proxy != nil {
 			s.routeMu.Lock()
@@ -634,14 +674,12 @@ func (s *Service) StopEnvironment(ctx context.Context, a Actor, project, environ
 			}
 			s.routeMu.Unlock()
 		}
-		for _, r := range replicas {
-			err = errors.Join(err, s.onDocker.Stop(ctx, r))
-		}
+		err = strategy.StopAll(ctx, s.onDocker, replicas)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.busy, key)
+	defer s.release(project, environment)
 	if err != nil {
 		return err
 	}
@@ -683,7 +721,8 @@ func (s *Service) Deployment(id string) (*Deployment, error) {
 }
 
 // Deployments returns the deployments the actor may read, newest first. Empty
-// filters match everything.
+// filters match everything. The limit is for those that are over: what runs is
+// always in the list.
 func (s *Service) Deployments(a Actor, project, environment string, limit int) []*Deployment {
 	if limit <= 0 {
 		limit = 100
@@ -691,8 +730,11 @@ func (s *Service) Deployments(a Actor, project, environment string, limit int) [
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	list := []*Deployment{}
-	for i := len(s.state.Deployments) - 1; i >= 0 && len(list) < limit; i-- {
+	for i := len(s.state.Deployments) - 1; i >= 0; i-- {
 		d := s.state.Deployments[i]
+		if len(list) >= limit && d.Status != DeployActive && d.Status != DeployRunning {
+			continue
+		}
 		if (project == "" || d.ProjectID == project) && (environment == "" || d.Environment == environment) &&
 			s.allowed(a, d.ProjectID, role.ProjectRead) {
 			list = append(list, d.clone())

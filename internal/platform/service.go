@@ -68,6 +68,9 @@ type Service struct {
 	state     state
 	saveErr   error
 	busy      map[string]bool               // "<project>/<environment>" with a rollout in progress
+	waiting   map[string]*waitingBuild      // the same -> build to deploy when the rollout has ended
+	closing   map[string]bool               // the same -> to be stopped when the rollout has ended
+	halted    []*Deployment                 // rollouts that the last stop of the server has interrupted
 	cancels   map[string]context.CancelFunc // run ID -> cancel
 	routes    map[string]Route              // subdomain -> wanted route
 	followers map[string]context.CancelFunc // replica ID -> stop reading its log
@@ -108,6 +111,7 @@ func New(cfg *config.AppConfig, opts Options) (s *Service, newAdminKey string, e
 		vars:     vars, keys: apikey.NewManager(key), teams: member.NewManager(),
 		events: activity.NewFeed(maxEvents), roles: role.DefaultRoles(),
 		slot: make(chan struct{}, cfg.MaxRuns), busy: map[string]bool{}, cancels: map[string]context.CancelFunc{},
+		waiting: map[string]*waitingBuild{}, closing: map[string]bool{},
 		routes: map[string]Route{}, followers: map[string]context.CancelFunc{}, seenAcks: map[string]string{},
 	}
 	if opts.Docker != nil {
@@ -140,6 +144,7 @@ func New(cfg *config.AppConfig, opts Options) (s *Service, newAdminKey string, e
 
 // Start begins the background work. Close ends it.
 func (s *Service) Start() {
+	s.resume()
 	go s.Hub.Run()
 	go s.notifier.Start(s.ctx)
 	go s.monitor()
@@ -364,6 +369,7 @@ func (s *Service) DeleteProject(ctx context.Context, a Actor, id string) error {
 			return fmt.Errorf("stop %s: %w", e, err)
 		}
 	}
+	s.removeLeftovers(ctx) // nobody knows them any more once the project is gone
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

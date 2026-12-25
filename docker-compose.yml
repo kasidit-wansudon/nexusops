@@ -37,6 +37,8 @@ services:
     group_add:
       - "${DOCKER_GID:-0}"
     restart: unless-stopped
+    # A rollout that is stopped half way first restores the old version.
+    stop_grace_period: 60s
     networks: [nexusops]
 
   proxy:

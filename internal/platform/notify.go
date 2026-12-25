@@ -43,13 +43,19 @@ func (s *Service) send(n *notification.Notification) {
 }
 
 func (s *Service) notifyDeployment(d *Deployment) {
-	if d.Status == DeployFailed && s.state.Notify.DeployFailure {
-		n := notification.BuildDeployNotification(d.ProjectID, d.Environment, "failed", fmt.Sprintf("v%d", d.Version))
-		n.Metadata["error"] = firstLine(d.Error)
-		s.send(n)
+	version := fmt.Sprintf("v%d", d.Version)
+	if d.Error != "" {
+		s.notifyDeployFailure(d.ProjectID, d.Environment, version, d.Error)
+	} else if s.state.Notify.DeploySuccess {
+		s.send(notification.BuildDeployNotification(d.ProjectID, d.Environment, "succeeded", version))
 	}
-	if d.Status == DeployActive && s.state.Notify.DeploySuccess {
-		s.send(notification.BuildDeployNotification(d.ProjectID, d.Environment, "succeeded", fmt.Sprintf("v%d", d.Version)))
+}
+
+func (s *Service) notifyDeployFailure(project, environment, version, problem string) {
+	if s.state.Notify.DeployFailure {
+		n := notification.BuildDeployNotification(project, environment, "failed", version)
+		n.Metadata["error"] = firstLine(problem)
+		s.send(n)
 	}
 }
 

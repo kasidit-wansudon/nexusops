@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -154,9 +155,21 @@ func (s *Service) execute(ctx context.Context, r *Run, job runner.Job) {
 	}
 }
 
+// waitingBuild is an image that is deployed as soon as the environment is free.
+type waitingBuild struct {
+	run *Run
+	req DeployRequest
+}
+
+const (
+	notDeployed = "the image was built but not deployed: "
+	outdated    = notDeployed + "a newer build of %s came first"
+)
+
 // deployBuild deploys the image of a successful run when deploy.on_success asks
 // for it: runs of the default branch go to that environment, pull requests get a
-// preview environment of their own.
+// preview environment of their own. Whatever the order in which runs end, the
+// newest one is what stays.
 func (s *Service) deployBuild(live, run *Run) {
 	cfg, err := projectconfig.Parse([]byte(run.Config))
 	if err != nil || cfg.Deploy.OnSuccess == "" {
@@ -177,16 +190,115 @@ func (s *Service) deployBuild(live, run *Run) {
 	default:
 		return
 	}
-	d, err := s.Deploy(Actor{UserID: run.TriggeredBy}, run.ProjectID, req)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err != nil {
-		live.Error = "the image was built but not deployed: " + err.Error()
-		s.record(activity.EventDeployFailed, run.TriggeredBy, run.ProjectID, fmt.Sprintf("pipeline #%d: %s", run.Number, live.Error))
-	} else {
-		live.DeploymentID = d.ID
+	key := run.ProjectID + "/" + req.Environment
+	before := s.waiting[key]
+	switch {
+	case live.closed:
+		live.Error = notDeployed + "the pull request is closed"
+	case s.newerBuild(live, req.Environment) || (before != nil && before.run.Number > live.Number):
+		live.Error = fmt.Sprintf(outdated, req.Environment)
+	case s.busy[key]:
+		if before != nil {
+			before.run.WaitsFor, before.run.Error = "", fmt.Sprintf(outdated, req.Environment)
+		}
+		s.waiting[key] = &waitingBuild{live, req}
+		live.WaitsFor = req.Environment
+	default:
+		s.startBuild(&waitingBuild{live, req})
 	}
 	s.save()
+}
+
+// newerBuild reports whether an environment has got the image of a later run
+// already. The caller holds s.mu.
+func (s *Service) newerBuild(run *Run, environment string) bool {
+	numbers := map[string]int{}
+	for _, r := range s.state.Runs {
+		numbers[r.ID] = r.Number
+	}
+	for _, d := range s.state.Deployments {
+		if d.ProjectID == run.ProjectID && d.Environment == environment && d.Status != DeployFailed && numbers[d.RunID] > run.Number {
+			return true
+		}
+	}
+	return false
+}
+
+// startBuild deploys the image of a run. The caller holds s.mu and saves.
+func (s *Service) startBuild(b *waitingBuild) {
+	run := b.run
+	run.WaitsFor = ""
+	d, err := s.deploy(Actor{UserID: run.TriggeredBy}, run.ProjectID, b.req)
+	if err == nil {
+		run.DeploymentID = d.ID
+		return
+	}
+	run.Error = notDeployed + err.Error()
+	s.record(activity.EventDeployFailed, run.TriggeredBy, run.ProjectID, fmt.Sprintf("pipeline #%d: %s", run.Number, run.Error))
+	s.notifyDeployFailure(run.ProjectID, b.req.Environment, fmt.Sprintf("of pipeline #%d", run.Number), err.Error())
+}
+
+// release ends the work on an environment and goes on with what has waited for
+// it. The caller holds s.mu and saves.
+func (s *Service) release(project, environment string) {
+	key := project + "/" + environment
+	delete(s.busy, key)
+	if s.ctx.Err() != nil {
+		return // the server stops; the next start marks what has waited
+	}
+	next, closing := s.waiting[key], s.closing[key]
+	delete(s.waiting, key)
+	delete(s.closing, key)
+	if next != nil && !next.run.closed {
+		s.startBuild(next)
+		return
+	}
+	if next != nil {
+		next.run.WaitsFor, next.run.Error = "", notDeployed+"the pull request is closed"
+	}
+	if closing {
+		s.work.Add(1)
+		go func() {
+			defer s.work.Done()
+			s.stopPreview(s.ctx, project, environment)
+		}()
+	}
+}
+
+// closePreview ends everything that belongs to a pull request: its pipeline
+// runs, a rollout that is going on and the environment. Runs that are started
+// later, because it was opened again, are not concerned.
+func (s *Service) closePreview(project string, pullRequest int) {
+	environment := previewEnvironment(pullRequest)
+	s.mu.Lock()
+	for _, r := range s.state.Runs {
+		if r.ProjectID == project && r.PullRequest == pullRequest {
+			r.closed = true
+			if cancel := s.cancels[r.ID]; cancel != nil {
+				cancel()
+			}
+		}
+	}
+	busy := s.busy[project+"/"+environment]
+	if busy {
+		s.closing[project+"/"+environment] = true
+	}
+	s.mu.Unlock()
+	if !busy {
+		ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+		defer cancel()
+		s.stopPreview(ctx, project, environment)
+	}
+}
+
+func (s *Service) stopPreview(ctx context.Context, project, environment string) {
+	err := s.StopEnvironment(ctx, Actor{UserID: "webhook"}, project, environment)
+	if err != nil && !errors.Is(err, ErrNotFound) { // not every pull request has a preview
+		s.logf("preview %s of %s: %v", environment, project, err)
+	}
 }
 
 func previewEnvironment(pullRequest int) string { return fmt.Sprintf("pr-%d", pullRequest) }
@@ -348,12 +460,7 @@ func (s *Service) Webhook(host string, e *projectgit.WebhookEvent) {
 			pr := e.PullRequest
 			switch pr.Action {
 			case "closed", "close", "merge":
-				ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
-				err := s.StopEnvironment(ctx, actor, project, previewEnvironment(pr.Number))
-				cancel()
-				if err != nil {
-					s.logf("preview of pull request %d: %v", pr.Number, err)
-				}
+				s.closePreview(project, pr.Number)
 				continue
 			case "opened", "synchronize", "reopened", "open", "reopen", "update":
 			default:

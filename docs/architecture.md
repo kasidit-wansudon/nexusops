@@ -16,7 +16,15 @@ the file. Rollouts and pipeline runs are goroutines; there is at most one rollou
 
 A restart does not touch deployed services. Runs and rollouts that were interrupted are marked as
 failed; when the server is stopped in an orderly way, a rollout first restores the old version.
-Afterwards the server finds its containers again by the IDs it has written down.
+Afterwards the server finds its containers again by the IDs it has written down. After a crash in the
+middle of a rollout it starts the missing replicas of the old version again.
+
+Every container carries the ID of its deployment as a label. A container whose deployment is known
+but no longer uses it is removed by the next check: what a crash has left, or what Docker could not
+remove in time.
+
+Builds are deployed in the order of their run numbers, not in the order in which they end. A build
+that finds a rollout in progress waits for its end, and only the newest one that waits is deployed.
 
 Every ten seconds it probes all containers, reads their CPU and memory use, evaluates the alerts
 (30 seconds of trouble raise one), removes expired previews and sends all routes to the proxy, which

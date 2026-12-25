@@ -133,10 +133,13 @@ type Run struct {
 	OwnConfig     bool                `json:"own_config"` // the file came with the request, not from the repository
 	Image         string              `json:"image,omitempty"`
 	DeploymentID  string              `json:"deployment_id,omitempty"`
+	WaitsFor      string              `json:"waits_for,omitempty"` // environment whose rollout has to end before the image is deployed
 	Steps         []runner.StepResult `json:"steps"`
 	CreatedAt     time.Time           `json:"created_at"`
 	StartedAt     *time.Time          `json:"started_at"`
 	FinishedAt    *time.Time          `json:"finished_at"`
+
+	closed bool // the pull request was closed after this run had started
 }
 
 // Ended reports whether the run has a final state.
