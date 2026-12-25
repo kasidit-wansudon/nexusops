@@ -74,6 +74,7 @@ type Daemon struct {
 	Started    []string        // images in the order their containers started
 	Builds     []string        // file names of every build context, joined by spaces
 	Pulled     []string        // images somebody asked the registry for
+	Networks   []string        // names of the networks that were created
 }
 
 // New starts a stand-in that is stopped at the end of the test.
@@ -341,6 +342,7 @@ func (d *Daemon) handleNetworks(w http.ResponseWriter, r *http.Request, parts []
 		var req struct{ Name string }
 		json.NewDecoder(r.Body).Decode(&req)
 		d.networks[req.Name] = true
+		d.Networks = append(d.Networks, req.Name)
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(map[string]string{"Id": req.Name})
 	case http.MethodDelete:

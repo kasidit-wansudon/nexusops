@@ -372,7 +372,7 @@ func (x *run) runStep(ctx context.Context, stage string, step parser.Step) error
 			if attempt > 0 {
 				x.log(step.Name, logpkg.StreamStderr, fmt.Sprintf("retry %d of %d", attempt, step.Retry))
 			}
-			if err = x.attempt(ctx, step, res); err == nil || ctx.Err() != nil {
+			if err = x.attempt(ctx, stage, step, res); err == nil || ctx.Err() != nil {
 				break
 			}
 		}
@@ -384,7 +384,7 @@ func (x *run) runStep(ctx context.Context, stage string, step parser.Step) error
 	return err
 }
 
-func (x *run) attempt(ctx context.Context, step parser.Step, res *StepResult) error {
+func (x *run) attempt(ctx context.Context, stage string, step parser.Step, res *StepResult) error {
 	stepCtx := ctx
 	if step.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -392,7 +392,7 @@ func (x *run) attempt(ctx context.Context, step parser.Step, res *StepResult) er
 		defer cancel()
 	}
 
-	network, stop, err := x.startServices(stepCtx, step)
+	network, stop, err := x.startServices(stepCtx, stage, step)
 	defer stop()
 	if err != nil {
 		return err
@@ -501,11 +501,12 @@ func (x *run) remove(id string) {
 
 // startServices starts the sidecar containers of a step in a network of their
 // own, where the step reaches them by name. stop is never nil.
-func (x *run) startServices(ctx context.Context, step parser.Step) (network string, stop func(), err error) {
+func (x *run) startServices(ctx context.Context, stage string, step parser.Step) (network string, stop func(), err error) {
 	if len(step.Services) == 0 {
 		return "", func() {}, nil
 	}
-	sum := sha256.Sum256([]byte(step.Name))
+	// Steps of two stages can have the same name.
+	sum := sha256.Sum256([]byte(stage + "\x00" + step.Name))
 	network = x.volume + "-" + hex.EncodeToString(sum[:4])
 	var ids []string
 	stop = func() {

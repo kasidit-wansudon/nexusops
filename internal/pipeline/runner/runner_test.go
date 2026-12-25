@@ -296,3 +296,20 @@ func TestMaskSecrets(t *testing.T) {
 		assert.Equal(t, "port 8080", mask.Replace("port 8080"))
 	}
 }
+
+func TestServicesOfStepsWithTheSameNameAreApart(t *testing.T) {
+	f := newFixture(t)
+	res := f.Execute(context.Background(), Job{ID: "r1", Project: "demo", Config: `
+name: demo
+stages:
+  - name: api
+    steps:
+      - {name: test, image: alpine, commands: ["true"], services: [{name: db, image: "postgres:17"}]}
+  - name: worker
+    steps:
+      - {name: test, image: alpine, commands: ["true"], services: [{name: db, image: "mysql:8"}]}
+`}, nil)
+	require.Equal(t, StatusSuccess, res.Status, res.Error)
+	require.Len(t, f.daemon.Networks, 2)
+	assert.NotEqual(t, f.daemon.Networks[0], f.daemon.Networks[1])
+}
