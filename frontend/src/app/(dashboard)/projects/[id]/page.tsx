@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { keepFollowing, notRunning } from "@/lib/output";
 import { useAction, useData, useSession } from "@/lib/session";
 import type { Deployment, LogLine, Project, Run, Team, User, Variable } from "@/lib/types";
 import { formatBytes, formatDate, webAddress } from "@/lib/utils";
@@ -96,17 +97,31 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
               </TabsList>
               <TabsContent value="environments" className="space-y-4">
                 <Loaded from={deployments}>
-                  {(list) =>
-                    active.length === 0 ? (
-                      <Card>
-                        <Empty>Nothing is running. Run the pipeline or deploy an image.</Empty>
-                      </Card>
-                    ) : (
-                      active.map((d) => (
-                        <Environment key={d.environment} path={path} d={d} list={list} onDone={deployments.reload} />
-                      ))
-                    )
-                  }
+                  {(list) => {
+                    const waiting = notRunning(list);
+                    return (
+                      <>
+                        {active.length + waiting.length === 0 && (
+                          <Card>
+                            <Empty>Nothing is running. Run the pipeline or deploy an image.</Empty>
+                          </Card>
+                        )}
+                        {active.map((d) => (
+                          <Environment key={d.environment} path={path} d={d} list={list} onDone={deployments.reload} />
+                        ))}
+                        {waiting.map((d) => (
+                          <Card key={d.environment} className="space-y-2 p-5">
+                            <p className="flex flex-wrap items-center gap-2 font-semibold">
+                              <EnvironmentBadge name={d.environment} />v{d.version}
+                              <StatusBadge status={d.status} />
+                            </p>
+                            <p className="break-all font-mono text-xs text-muted-foreground">{d.image}</p>
+                            {d.error && <ErrorNote>Nothing is running here: {d.error}</ErrorNote>}
+                          </Card>
+                        ))}
+                      </>
+                    );
+                  }}
                 </Loaded>
               </TabsContent>
               <TabsContent value="history">
@@ -123,7 +138,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                 <Logs path={path} environments={active.map((d) => d.environment)} />
               </TabsContent>
               <TabsContent value="variables">
-                <Variables path={path} environments={active.map((d) => d.environment)} />
+                <Variables path={path} environments={deployments.data?.map((d) => d.environment) ?? []} />
               </TabsContent>
               <TabsContent value="settings" className="space-y-6">
                 <Settings path={path} project={p} onDone={project.reload} />
@@ -302,6 +317,7 @@ function Environment({
         </p>
       )}
       <div className="mt-4 space-y-2 empty:hidden">
+        {d.error && <ErrorNote>{d.error}</ErrorNote>}
         {d.health.message && <ErrorNote>{d.health.message}</ErrorNote>}
         {newest && newest.status === "deploying" && (
           <p className="text-sm text-nexus-blue-400">
@@ -346,19 +362,16 @@ function Logs({ path, environments }: { path: string; environments: string[] }) 
   useEffect(() => {
     const abort = new AbortController();
     const query = new URLSearchParams({ environment, tail: "500", ...(level ? { level } : {}) });
-    (async () => {
-      try {
-        const lines = await client.get<LogLine[]>(`${path}/logs?${query}`, abort.signal);
-        setState({ lines, error: null });
-        await client.stream(
-          `${path}/logs/stream?${query}`,
-          (_, line) => setState((old) => ({ ...old, lines: [...old.lines.slice(-1999), line as LogLine] })),
-          abort.signal
-        );
-      } catch (reason) {
-        if (!abort.signal.aborted) setState((old) => ({ ...old, error: (reason as Error).message }));
-      }
-    })();
+    void keepFollowing<LogLine>(
+      client,
+      { last: `${path}/logs?${query}`, live: `${path}/logs/stream?${query}` },
+      {
+        lines: (lines) => setState({ lines, error: null }),
+        line: (line) => setState((old) => ({ ...old, lines: [...old.lines.slice(-1999), line] })),
+        error: (error) => setState((old) => ({ ...old, error })),
+      },
+      abort.signal
+    );
     return () => abort.abort();
   }, [client, path, environment, level]);
 
@@ -396,8 +409,8 @@ function Logs({ path, environments }: { path: string; environments: string[] }) 
 
 function Variables({ path, environments }: { path: string; environments: string[] }) {
   const { client } = useSession();
-  const options = [...new Set(["production", ...environments, "build"])];
   const [environment, setEnvironment] = useState(environments[0] ?? "production");
+  const options = [...new Set(["production", ...environments, "build", environment])];
   const query = `?environment=${encodeURIComponent(environment)}`;
   const vars = useData<Variable[]>(`${path}/env${query}`);
   return (
@@ -406,6 +419,18 @@ function Variables({ path, environments }: { path: string; environments: string[
       action={
         <div className="flex items-center gap-2">
           <EnvironmentPicker value={environment} onChange={setEnvironment} options={options} />
+          <FormButton
+            variant="outline"
+            label="Other"
+            title="Another environment"
+            description="Shows its variables. It does not have to exist: set the variables before the first deployment."
+            submitLabel="Show"
+            submit={async ({ name }) => setEnvironment(name)}
+          >
+            <Field label="Name">
+              <Input name="name" required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" maxLength={20} placeholder="staging" />
+            </Field>
+          </FormButton>
           <FormButton
             label="Set"
             title={`Set a variable of ${environment}`}

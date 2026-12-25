@@ -107,6 +107,7 @@ export interface Run {
   triggered_by: string;
   image?: string;
   deployment_id?: string;
+  waits_for?: string; // environment in which a rollout has to end first
   steps: Step[];
   created_at: string;
   started_at: string | null;

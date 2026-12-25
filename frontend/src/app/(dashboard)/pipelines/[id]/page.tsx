@@ -7,6 +7,7 @@ import { use, useEffect, useState } from "react";
 import { Output } from "@/components/output";
 import { Empty, ErrorNote, Loaded, PageHeader, Row, Section, StatusBadge } from "@/components/shared";
 import { Button } from "@/components/ui/button";
+import { gather } from "@/lib/output";
 import { useAction, useData, useSession } from "@/lib/session";
 import type { Artifact, Run, RunLine, RunStatus } from "@/lib/types";
 import { between, cn, formatBytes, formatDate, formatDuration, shortHash } from "@/lib/utils";
@@ -40,19 +41,20 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
 
   useEffect(() => {
     const abort = new AbortController();
-    let buffer: RunLine[] = [];
+    const output = gather<RunLine>(setLines);
     client
       .stream(
         `${path}/logs/stream`,
         (event, data) => {
-          if (event === "end") return;
-          buffer = [...buffer, data as RunLine];
-          setLines(buffer);
+          if (event !== "end") output.add(data as RunLine);
         },
         abort.signal
       )
       .catch(() => {}); // the state of the run is loaded separately
-    return () => abort.abort();
+    return () => {
+      abort.abort();
+      output.stop();
+    };
   }, [client, path]);
 
   const save = (artifact: Artifact) =>
@@ -125,6 +127,7 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
               <p className="break-all text-sm text-muted-foreground">
                 Built <span className="font-mono text-foreground">{r.image}</span>
                 {r.deployment_id && " and started its deployment"}.
+                {r.waits_for && ` It is deployed to ${r.waits_for} when the rollout there has ended.`}
               </p>
             )}
             <div className="grid gap-6 xl:grid-cols-[20rem_minmax(0,1fr)]">
