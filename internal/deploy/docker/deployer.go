@@ -1,430 +1,205 @@
+// Package docker runs services as containers of one Docker host.
 package docker
 
 import (
 	"context"
 	"fmt"
-	"sync"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/kasidit-wansudon/nexusops/internal/deploy/strategy"
+	pkgdocker "github.com/kasidit-wansudon/nexusops/internal/pkg/docker"
 )
 
-// HealthConfig defines health check parameters for a deployed container.
-type HealthConfig struct {
-	Path     string
-	Interval time.Duration
-	Timeout  time.Duration
-	Retries  int
-}
+// RouteFunc sends the traffic of a service to the given backends.
+type RouteFunc func(ctx context.Context, backends []strategy.Backend) error
 
-// DeployConfig holds all configuration needed to deploy a service via Docker Compose.
-type DeployConfig struct {
-	ProjectName string
-	Image       string
-	Tag         string
-	Port        int
-	Replicas    int
-	Env         map[string]string
-	Volumes     []string
-	Network     string
-	HealthCheck *HealthConfig
-}
-
-// ContainerInfo represents a single running container within a deployment.
-type ContainerInfo struct {
-	ID     string
-	Name   string
-	Status string
-	Port   int
-}
-
-// Deployment represents a deployed set of containers for a project.
-type Deployment struct {
-	ID          string
-	ProjectName string
-	Image       string
-	Status      string
-	CreatedAt   time.Time
-	Containers  []ContainerInfo
-}
-
-// dockerClient is an internal abstraction over the Docker API so the deployer
-// can be tested without a real daemon.
-type dockerClient struct {
-	// In a production build this would hold *client.Client from the
-	// github.com/docker/docker SDK.  We keep the struct so the package
-	// compiles stand-alone and can be wired up later.
-	endpoint string
-}
-
-func newDockerClient() (*dockerClient, error) {
-	return &dockerClient{endpoint: "unix:///var/run/docker.sock"}, nil
-}
-
-func (c *dockerClient) pullImage(ctx context.Context, image, tag string) error {
-	ref := image
-	if tag != "" {
-		ref = image + ":" + tag
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	_ = ref // would call client.ImagePull(ctx, ref, ...)
-	return nil
-}
-
-func (c *dockerClient) createNetwork(ctx context.Context, name string) error {
-	if name == "" {
-		return fmt.Errorf("network name must not be empty")
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	return nil
-}
-
-func (c *dockerClient) createContainer(ctx context.Context, opts containerOpts) (string, error) {
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	default:
-	}
-	id := uuid.New().String()[:12]
-	_ = opts
-	return id, nil
-}
-
-func (c *dockerClient) startContainer(ctx context.Context, id string) error {
-	if id == "" {
-		return fmt.Errorf("container id must not be empty")
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	return nil
-}
-
-func (c *dockerClient) stopContainer(ctx context.Context, id string) error {
-	if id == "" {
-		return fmt.Errorf("container id must not be empty")
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	return nil
-}
-
-func (c *dockerClient) removeContainer(ctx context.Context, id string) error {
-	if id == "" {
-		return fmt.Errorf("container id must not be empty")
-	}
-	return c.stopContainer(ctx, id)
-}
-
-type containerOpts struct {
-	Name        string
-	Image       string
-	Env         []string
-	Ports       []portMapping
-	Volumes     []string
-	Network     string
-	HealthCheck *HealthConfig
-}
-
-type portMapping struct {
-	Host      int
-	Container int
-}
-
-// Deployer manages Docker-based deployments.
+// Deployer starts and stops replicas.
 type Deployer struct {
-	client      *dockerClient
-	mu          sync.RWMutex
-	deployments map[string]*Deployment
+	client *pkgdocker.DockerClient
+	// network is the Docker network that replicas join. When it is empty every
+	// replica is published on a free port of 127.0.0.1 instead.
+	network string
 }
 
-// NewDeployer creates a Deployer with a connected Docker client.
-func NewDeployer() (*Deployer, error) {
-	c, err := newDockerClient()
-	if err != nil {
-		return nil, fmt.Errorf("docker client init: %w", err)
-	}
-	return &Deployer{
-		client:      c,
-		deployments: make(map[string]*Deployment),
-	}, nil
+// NewDeployer creates a Deployer. Set network when NexusOps and its proxy run in
+// containers themselves: they then reach the replicas by name in that network.
+func NewDeployer(client *pkgdocker.DockerClient, network string) *Deployer {
+	return &Deployer{client: client, network: network}
 }
 
-// Deploy pulls the image, creates a network when configured, starts the
-// requested number of replica containers, and waits for health checks to pass.
-func (d *Deployer) Deploy(ctx context.Context, config *DeployConfig) (*Deployment, error) {
-	if config == nil {
-		return nil, fmt.Errorf("deploy config must not be nil")
-	}
-	if config.Image == "" {
-		return nil, fmt.Errorf("image is required")
-	}
-	if config.Replicas <= 0 {
-		config.Replicas = 1
-	}
-	if config.ProjectName == "" {
-		config.ProjectName = "nexusops-" + uuid.New().String()[:8]
-	}
-
-	// Pull image.
-	if err := d.client.pullImage(ctx, config.Image, config.Tag); err != nil {
-		return nil, fmt.Errorf("pull image %s:%s: %w", config.Image, config.Tag, err)
-	}
-
-	// Ensure network exists.
-	network := config.Network
-	if network == "" {
-		network = config.ProjectName + "_default"
-	}
-	if err := d.client.createNetwork(ctx, network); err != nil {
-		return nil, fmt.Errorf("create network %s: %w", network, err)
-	}
-
-	imageRef := config.Image
-	if config.Tag != "" {
-		imageRef = config.Image + ":" + config.Tag
-	}
-
-	deployment := &Deployment{
-		ID:          uuid.New().String(),
-		ProjectName: config.ProjectName,
-		Image:       imageRef,
-		Status:      "creating",
-		CreatedAt:   time.Now().UTC(),
-		Containers:  make([]ContainerInfo, 0, config.Replicas),
-	}
-
-	envSlice := mapToEnvSlice(config.Env)
-
-	for i := 0; i < config.Replicas; i++ {
-		hostPort := config.Port + i
-		name := fmt.Sprintf("%s_%d", config.ProjectName, i+1)
-		opts := containerOpts{
-			Name:    name,
-			Image:   imageRef,
-			Env:     envSlice,
-			Ports:   []portMapping{{Host: hostPort, Container: config.Port}},
-			Volumes: config.Volumes,
-			Network: network,
-			HealthCheck: config.HealthCheck,
-		}
-
-		cID, err := d.client.createContainer(ctx, opts)
-		if err != nil {
-			deployment.Status = "failed"
-			d.storeDeployment(deployment)
-			return deployment, fmt.Errorf("create container %s: %w", name, err)
-		}
-
-		if err := d.client.startContainer(ctx, cID); err != nil {
-			deployment.Status = "failed"
-			d.storeDeployment(deployment)
-			return deployment, fmt.Errorf("start container %s: %w", cID, err)
-		}
-
-		deployment.Containers = append(deployment.Containers, ContainerInfo{
-			ID:     cID,
-			Name:   name,
-			Status: "running",
-			Port:   hostPort,
-		})
-	}
-
-	// Wait for health checks when configured.
-	if config.HealthCheck != nil {
-		if err := d.waitForHealth(ctx, deployment, config.HealthCheck); err != nil {
-			deployment.Status = "unhealthy"
-			d.storeDeployment(deployment)
-			return deployment, fmt.Errorf("health check failed: %w", err)
-		}
-	}
-
-	deployment.Status = "running"
-	d.storeDeployment(deployment)
-	return deployment, nil
+// Infra returns the building blocks a rollout strategy needs, with route as the
+// way to switch traffic.
+func (d *Deployer) Infra(route RouteFunc) strategy.Infra {
+	return &infra{Deployer: d, route: route}
 }
 
-// Stop halts all containers in a deployment and marks it stopped.
-func (d *Deployer) Stop(ctx context.Context, deploymentID string) error {
-	d.mu.Lock()
-	dep, ok := d.deployments[deploymentID]
-	if !ok {
-		d.mu.Unlock()
-		return fmt.Errorf("deployment %s not found", deploymentID)
-	}
-	d.mu.Unlock()
-
-	for i := range dep.Containers {
-		if err := d.client.stopContainer(ctx, dep.Containers[i].ID); err != nil {
-			return fmt.Errorf("stop container %s: %w", dep.Containers[i].ID, err)
-		}
-		dep.Containers[i].Status = "stopped"
-	}
-
-	d.mu.Lock()
-	dep.Status = "stopped"
-	d.mu.Unlock()
-	return nil
+type infra struct {
+	*Deployer
+	route RouteFunc
+	ready map[string]bool // images that have been pulled during this rollout
 }
 
-// Scale adjusts the number of running containers for a deployment.  When
-// scaling up new containers are created; when scaling down excess containers
-// are removed starting from the highest index.
-func (d *Deployer) Scale(ctx context.Context, deploymentID string, replicas int) error {
-	if replicas < 0 {
-		return fmt.Errorf("replicas must be non-negative, got %d", replicas)
-	}
-
-	d.mu.Lock()
-	dep, ok := d.deployments[deploymentID]
-	if !ok {
-		d.mu.Unlock()
-		return fmt.Errorf("deployment %s not found", deploymentID)
-	}
-	d.mu.Unlock()
-
-	current := len(dep.Containers)
-	if replicas == current {
+func (i *infra) Route(ctx context.Context, backends []strategy.Backend) error {
+	if i.route == nil {
 		return nil
 	}
+	return i.route(ctx, backends)
+}
 
-	if replicas > current {
-		// Scale up.
-		basePort := 8080
-		if current > 0 {
-			basePort = dep.Containers[current-1].Port + 1
+// Start pulls the image if needed and starts one replica.
+func (i *infra) Start(ctx context.Context, t *strategy.DeployTarget, index int) (strategy.Replica, error) {
+	if !i.ready[t.Image] {
+		if err := i.client.EnsureImage(ctx, t.Image); err != nil {
+			return strategy.Replica{}, err
 		}
-		for i := current; i < replicas; i++ {
-			name := fmt.Sprintf("%s_%d", dep.ProjectName, i+1)
-			opts := containerOpts{
-				Name:  name,
-				Image: dep.Image,
-				Ports: []portMapping{{Host: basePort + (i - current), Container: basePort}},
+		if i.network != "" {
+			if err := i.client.EnsureNetwork(ctx, i.network); err != nil {
+				return strategy.Replica{}, err
 			}
-			cID, err := d.client.createContainer(ctx, opts)
-			if err != nil {
-				return fmt.Errorf("create replica %d: %w", i+1, err)
-			}
-			if err := d.client.startContainer(ctx, cID); err != nil {
-				return fmt.Errorf("start replica %d: %w", i+1, err)
-			}
-			d.mu.Lock()
-			dep.Containers = append(dep.Containers, ContainerInfo{
-				ID:     cID,
-				Name:   name,
-				Status: "running",
-				Port:   basePort + (i - current),
-			})
-			d.mu.Unlock()
 		}
+		if i.ready == nil {
+			i.ready = map[string]bool{}
+		}
+		i.ready[t.Image] = true
+	}
+
+	name := fmt.Sprintf("%s-%d", t.Name, index+1)
+	cfg := pkgdocker.ContainerConfig{
+		Image:       t.Image,
+		Name:        name,
+		Env:         t.Env,
+		Labels:      t.Labels,
+		NanoCPUs:    t.NanoCPUs,
+		MemoryBytes: t.MemoryBytes,
+		Restart:     true,
+	}
+	if i.network != "" {
+		cfg.Network = i.network
 	} else {
-		// Scale down — remove from the end.
-		for i := current - 1; i >= replicas; i-- {
-			if err := d.client.removeContainer(ctx, dep.Containers[i].ID); err != nil {
-				return fmt.Errorf("remove container %s: %w", dep.Containers[i].ID, err)
-			}
-		}
-		d.mu.Lock()
-		dep.Containers = dep.Containers[:replicas]
-		d.mu.Unlock()
+		cfg.PublishPort = t.Port
 	}
 
-	return nil
+	id, err := i.client.CreateContainer(ctx, cfg)
+	if err != nil {
+		return strategy.Replica{}, err
+	}
+	r := strategy.Replica{ID: id, Name: name}
+	if err = i.client.StartContainer(ctx, id); err == nil {
+		r.Address, err = i.Address(ctx, r, t.Port)
+	}
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = i.client.RemoveContainer(cleanup, id, true)
+		return strategy.Replica{}, err
+	}
+	return r, nil
 }
 
-// GetStatus returns the current state of a deployment.
-func (d *Deployer) GetStatus(ctx context.Context, deploymentID string) (*Deployment, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	dep, ok := d.deployments[deploymentID]
-	if !ok {
-		return nil, fmt.Errorf("deployment %s not found", deploymentID)
-	}
-
-	// Return a shallow copy so callers do not need to hold the lock.
-	out := *dep
-	out.Containers = make([]ContainerInfo, len(dep.Containers))
-	copy(out.Containers, dep.Containers)
-	return &out, nil
-}
-
-// List returns all tracked deployments.
-func (d *Deployer) List(ctx context.Context) ([]*Deployment, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	result := make([]*Deployment, 0, len(d.deployments))
-	for _, dep := range d.deployments {
-		cp := *dep
-		cp.Containers = make([]ContainerInfo, len(dep.Containers))
-		copy(cp.Containers, dep.Containers)
-		result = append(result, &cp)
-	}
-	return result, nil
-}
-
-// storeDeployment saves or updates a deployment in the internal map.
-func (d *Deployer) storeDeployment(dep *Deployment) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.deployments[dep.ID] = dep
-}
-
-// waitForHealth polls each container's health endpoint until all pass or the
-// context expires.
-func (d *Deployer) waitForHealth(ctx context.Context, dep *Deployment, hc *HealthConfig) error {
-	if hc.Retries <= 0 {
-		hc.Retries = 3
-	}
-	interval := hc.Interval
-	if interval == 0 {
-		interval = 5 * time.Second
-	}
-
-	for _, c := range dep.Containers {
-		healthy := false
-		for attempt := 0; attempt < hc.Retries; attempt++ {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(interval):
-			}
-
-			// In a real implementation this would HTTP GET
-			// http://localhost:<port><hc.Path> and check for 2xx.
-			_ = fmt.Sprintf("http://localhost:%d%s", c.Port, hc.Path)
-			healthy = true
-			break
-		}
-		if !healthy {
-			return fmt.Errorf("container %s failed health check after %d attempts", c.ID, hc.Retries)
-		}
-	}
-	return nil
-}
-
-// mapToEnvSlice converts a string map to KEY=VALUE slice.
-func mapToEnvSlice(m map[string]string) []string {
-	if m == nil {
+// Stop stops a replica gracefully and removes it.
+func (d *Deployer) Stop(ctx context.Context, r strategy.Replica) error {
+	if err := d.client.StopContainer(ctx, r.ID, 10*time.Second); err != nil && pkgdocker.IsNotFound(err) {
 		return nil
 	}
-	out := make([]string, 0, len(m))
-	for k, v := range m {
-		out = append(out, k+"="+v)
+	if err := d.client.RemoveContainer(ctx, r.ID, true); err != nil && !pkgdocker.IsNotFound(err) {
+		return err
 	}
-	return out
+	return nil
+}
+
+// Address returns where a running replica can be reached. A published port
+// changes when Docker restarts the container.
+func (d *Deployer) Address(ctx context.Context, r strategy.Replica, port int) (string, error) {
+	if d.network != "" {
+		return net.JoinHostPort(r.Name, strconv.Itoa(port)), nil
+	}
+	state, err := d.client.Inspect(ctx, r.ID)
+	if err != nil {
+		return "", err
+	}
+	if !state.Running {
+		return "", fmt.Errorf("container %s ended with exit code %d", r.Name, state.ExitCode)
+	}
+	if state.HostPort == 0 {
+		return "", fmt.Errorf("container %s has no published port", r.Name)
+	}
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(state.HostPort)), nil
+}
+
+// WaitHealthy probes a replica every second until it is healthy. It gives up
+// when the container has ended or after interval x retries.
+func (d *Deployer) WaitHealthy(ctx context.Context, t *strategy.DeployTarget, r strategy.Replica) error {
+	hc := t.HealthCheck
+	limit := hc.Interval * time.Duration(hc.Retries)
+	if limit <= 0 {
+		limit = time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+
+	step := min(time.Second, limit/5)
+	for {
+		err := d.Probe(ctx, hc, r)
+		if err == nil {
+			return nil
+		}
+		if state, inspectErr := d.client.Inspect(ctx, r.ID); inspectErr == nil && !state.Running {
+			return fmt.Errorf("the container ended with exit code %d", state.ExitCode)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("gave up after %s: %w", limit, err)
+		case <-time.After(step):
+		}
+	}
+}
+
+// Probe checks the health of a replica once.
+func (d *Deployer) Probe(ctx context.Context, hc strategy.HealthCheck, r strategy.Replica) error {
+	timeout := hc.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if hc.Path == "" {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", r.Address)
+		if err != nil {
+			return err
+		}
+		return conn.Close()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+r.Address+"/"+strings.TrimPrefix(hc.Path, "/"), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("%s answered with status %d", hc.Path, resp.StatusCode)
+	}
+	return nil
+}
+
+// Usage returns the CPU use (1.0 = one core) and memory use in bytes.
+func (d *Deployer) Usage(ctx context.Context, r strategy.Replica) (cpu, memory float64, err error) {
+	return d.client.Usage(ctx, r.ID)
+}
+
+// FollowLogs copies the output of a replica until it ends or ctx is done.
+func (d *Deployer) FollowLogs(ctx context.Context, r strategy.Replica, since time.Time, stdout, stderr io.Writer) error {
+	from := ""
+	if !since.IsZero() {
+		from = strconv.FormatInt(since.Unix(), 10)
+	}
+	return d.client.FollowLogs(ctx, r.ID, from, stdout, stderr)
 }

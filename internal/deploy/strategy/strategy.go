@@ -1,12 +1,17 @@
+// Package strategy holds the ways to replace a running version of a service
+// with a new one. A strategy decides the order of the steps; an Infra carries
+// them out.
 package strategy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
 
-// HealthCheck defines how to verify a deployment target is healthy.
+// HealthCheck defines how to verify a deployment target is healthy. Without a
+// path a replica is healthy as soon as its port accepts connections.
 type HealthCheck struct {
 	Path     string
 	Interval time.Duration
@@ -14,36 +19,144 @@ type HealthCheck struct {
 	Retries  int
 }
 
-// DeployTarget represents a single version of a service that can be deployed
-// or rolled back.
+// DeployTarget is one version of a service.
 type DeployTarget struct {
-	Name        string
+	Name        string // unique per deployment, prefix of the replica names
 	Image       string
 	Replicas    int
 	Port        int
 	Env         map[string]string
-	HealthCheck *HealthCheck
+	NanoCPUs    int64
+	MemoryBytes int64
+	Labels      map[string]string
+	HealthCheck HealthCheck
+}
+
+// Replica is one running instance of a target.
+type Replica struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Address string `json:"address"` // host:port under which the proxy reaches it
+}
+
+// Backend is a replica with its share of the traffic.
+type Backend struct {
+	Address string `json:"address"`
+	Weight  int    `json:"weight"`
+}
+
+// Running is the version that serves traffic before a rollout.
+type Running struct {
+	Target   *DeployTarget
+	Replicas []Replica
+}
+
+// Infra carries out the steps of a rollout.
+type Infra interface {
+	// Start starts one replica. When it fails nothing may be left behind.
+	Start(ctx context.Context, target *DeployTarget, index int) (Replica, error)
+	// Stop removes a replica. Removing one that is gone is not an error.
+	Stop(ctx context.Context, replica Replica) error
+	// WaitHealthy returns nil once the replica is healthy, or an error when it
+	// does not become healthy in the time its health check allows.
+	WaitHealthy(ctx context.Context, target *DeployTarget, replica Replica) error
+	// Route sends the traffic of the service to these backends and no others.
+	Route(ctx context.Context, backends []Backend) error
 }
 
 // Strategy is the contract every deployment strategy must satisfy.
 type Strategy interface {
-	// Execute transitions traffic from current to target.  current may be nil
-	// for a first deploy.
-	Execute(ctx context.Context, current, target *DeployTarget) error
-
-	// Rollback reverts to the given target (typically the previous version).
-	Rollback(ctx context.Context, target *DeployTarget) error
+	// Execute replaces current, which is nil on a first deployment, by target
+	// and returns the new replicas. When it fails, the replicas it started are
+	// gone and the returned replicas are those of current.
+	Execute(ctx context.Context, infra Infra, current *Running, target *DeployTarget) ([]Replica, error)
 
 	// Name returns a human-readable identifier for this strategy.
 	Name() string
+}
+
+// New returns the strategy with the given name; an empty name means rolling.
+func New(name string) (Strategy, error) {
+	switch name {
+	case "", "rolling":
+		return NewRollingUpdate(1), nil
+	case "blue-green":
+		return NewBlueGreen(), nil
+	case "canary":
+		return NewCanary(10), nil
+	}
+	return nil, fmt.Errorf("unknown strategy %q (rolling, blue-green, canary)", name)
+}
+
+func check(target *DeployTarget) error {
+	if target == nil {
+		return errors.New("target must not be nil")
+	}
+	if target.Replicas <= 0 {
+		target.Replicas = 1
+	}
+	return nil
+}
+
+func evenly(sets ...[]Replica) []Backend {
+	backends := []Backend{}
+	for _, set := range sets {
+		for _, r := range set {
+			backends = append(backends, Backend{Address: r.Address, Weight: 1})
+		}
+	}
+	return backends
+}
+
+// startHealthy starts the replicas from..to-1 and waits until all of them are
+// healthy. When one fails, all of them are removed.
+func startHealthy(ctx context.Context, infra Infra, target *DeployTarget, from, to int) ([]Replica, error) {
+	var started []Replica
+	for i := from; i < to; i++ {
+		r, err := infra.Start(ctx, target, i)
+		if err != nil {
+			stopAll(ctx, infra, started)
+			return nil, fmt.Errorf("start replica %d: %w", i+1, err)
+		}
+		started = append(started, r)
+	}
+	for i, r := range started {
+		if err := infra.WaitHealthy(ctx, target, r); err != nil {
+			stopAll(ctx, infra, started)
+			return nil, fmt.Errorf("replica %d is not healthy: %w", from+i+1, err)
+		}
+	}
+	return started, nil
+}
+
+// stopAll removes replicas even when ctx has been cancelled, because it is used
+// to clean up.
+func stopAll(ctx context.Context, infra Infra, replicas []Replica) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	for _, r := range replicas {
+		_ = infra.Stop(ctx, r)
+	}
+}
+
+func pause(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
 }
 
 // ---------------------------------------------------------------------------
 // RollingUpdate
 // ---------------------------------------------------------------------------
 
-// RollingUpdate replaces containers one batch at a time, running a health
-// check after each batch before proceeding.
+// RollingUpdate replaces replicas one batch at a time. New replicas get traffic
+// before the old ones of the same batch are removed.
 type RollingUpdate struct {
 	BatchSize int
 }
@@ -57,80 +170,90 @@ func NewRollingUpdate(batchSize int) *RollingUpdate {
 	return &RollingUpdate{BatchSize: batchSize}
 }
 
-func (r *RollingUpdate) Name() string { return "rolling-update" }
+// Name returns "rolling".
+func (r *RollingUpdate) Name() string { return "rolling" }
 
 // Execute performs a rolling update from current to target.
-func (r *RollingUpdate) Execute(ctx context.Context, current, target *DeployTarget) error {
-	if target == nil {
-		return fmt.Errorf("target must not be nil")
+func (r *RollingUpdate) Execute(ctx context.Context, infra Infra, current *Running, target *DeployTarget) ([]Replica, error) {
+	if err := check(target); err != nil {
+		return nil, err
+	}
+	var before, old, fresh []Replica
+	if current != nil {
+		before = current.Replicas
+		old = append(old, before...)
 	}
 
-	totalReplicas := target.Replicas
-	if totalReplicas <= 0 {
-		totalReplicas = 1
+	for len(fresh) < target.Replicas {
+		if err := ctx.Err(); err != nil {
+			return r.restore(ctx, infra, current, old, fresh, fmt.Errorf("rolling update cancelled: %w", err))
+		}
+		batch := min(r.BatchSize, target.Replicas-len(fresh))
+		started, err := startHealthy(ctx, infra, target, len(fresh), len(fresh)+batch)
+		if err != nil {
+			return r.restore(ctx, infra, current, old, fresh, err)
+		}
+		fresh = append(fresh, started...)
+
+		// The last batch takes all remaining old replicas with it.
+		leaving := min(batch, len(old))
+		if len(fresh) == target.Replicas {
+			leaving = len(old)
+		}
+		if err := infra.Route(ctx, evenly(old[leaving:], fresh)); err != nil {
+			return r.restore(ctx, infra, current, old, fresh, fmt.Errorf("switch traffic: %w", err))
+		}
+		stopAll(ctx, infra, old[:leaving])
+		old = old[leaving:]
 	}
-
-	replaced := 0
-	for replaced < totalReplicas {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("rolling update cancelled: %w", ctx.Err())
-		default:
-		}
-
-		batchEnd := replaced + r.BatchSize
-		if batchEnd > totalReplicas {
-			batchEnd = totalReplicas
-		}
-
-		// Stop old replicas in this batch.
-		if current != nil {
-			for i := replaced; i < batchEnd; i++ {
-				if err := stopReplica(ctx, current, i); err != nil {
-					return fmt.Errorf("stop old replica %d: %w", i, err)
-				}
-			}
-		}
-
-		// Start new replicas in this batch.
-		for i := replaced; i < batchEnd; i++ {
-			if err := startReplica(ctx, target, i); err != nil {
-				return fmt.Errorf("start new replica %d: %w", i, err)
-			}
-		}
-
-		// Health check after each batch.
-		if target.HealthCheck != nil {
-			if err := checkHealth(ctx, target, replaced, batchEnd); err != nil {
-				return fmt.Errorf("health check failed for batch [%d..%d): %w", replaced, batchEnd, err)
-			}
-		}
-
-		replaced = batchEnd
-	}
-
-	return nil
+	return fresh, nil
 }
 
-// Rollback performs a rolling update back to the given target.
-func (r *RollingUpdate) Rollback(ctx context.Context, target *DeployTarget) error {
-	if target == nil {
-		return fmt.Errorf("rollback target must not be nil")
+// restore brings the previous version back to its full size after a failure.
+func (r *RollingUpdate) restore(ctx context.Context, infra Infra, current *Running, old, fresh []Replica, cause error) ([]Replica, error) {
+	if current == nil {
+		stopAll(ctx, infra, fresh)
+		return nil, cause
 	}
-	// A rollback is simply a rolling update to the old version with no
-	// "current" to tear down first (the caller has already marked the
-	// failed deployment).
-	return r.Execute(ctx, nil, target)
+	ctx = context.WithoutCancel(ctx)
+	kept := append([]Replica{}, old...)
+	for i := 0; len(kept) < len(current.Replicas) && i < len(current.Replicas); i++ {
+		if containsName(kept, current.Replicas[i]) {
+			continue
+		}
+		replica, err := infra.Start(ctx, current.Target, i)
+		if err != nil {
+			cause = errors.Join(cause, fmt.Errorf("the previous version could not be restored completely: %w", err))
+			break
+		}
+		kept = append(kept, replica)
+	}
+	if len(fresh) > 0 {
+		if err := infra.Route(ctx, evenly(kept)); err != nil {
+			cause = errors.Join(cause, fmt.Errorf("switch traffic back: %w", err))
+		}
+	}
+	stopAll(ctx, infra, fresh)
+	return kept, cause
+}
+
+func containsName(replicas []Replica, r Replica) bool {
+	for _, k := range replicas {
+		if k.Name == r.Name {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
 // BlueGreen
 // ---------------------------------------------------------------------------
 
-// BlueGreen deploys the new version alongside the old one, switches traffic
-// atomically, then tears down the old version.
+// BlueGreen starts the new version alongside the old one, switches all traffic
+// at once, then removes the old version.
 type BlueGreen struct {
-	SwapDelay time.Duration // optional delay before tearing down old
+	SwapDelay time.Duration // time for open connections before the old version is removed
 }
 
 // NewBlueGreen creates a BlueGreen strategy with sensible defaults.
@@ -138,334 +261,135 @@ func NewBlueGreen() *BlueGreen {
 	return &BlueGreen{SwapDelay: 5 * time.Second}
 }
 
+// Name returns "blue-green".
 func (bg *BlueGreen) Name() string { return "blue-green" }
 
-// Execute brings up the green environment, verifies health, switches traffic,
-// and tears down the blue (old) environment.
-func (bg *BlueGreen) Execute(ctx context.Context, current, target *DeployTarget) error {
-	if target == nil {
-		return fmt.Errorf("target must not be nil")
+// Execute performs a blue-green deployment.
+func (bg *BlueGreen) Execute(ctx context.Context, infra Infra, current *Running, target *DeployTarget) ([]Replica, error) {
+	if err := check(target); err != nil {
+		return nil, err
 	}
-
-	replicas := target.Replicas
-	if replicas <= 0 {
-		replicas = 1
-	}
-
-	// 1. Deploy all green replicas.
-	for i := 0; i < replicas; i++ {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("blue-green cancelled during green deploy: %w", ctx.Err())
-		default:
-		}
-		if err := startReplica(ctx, target, i); err != nil {
-			return fmt.Errorf("start green replica %d: %w", i, err)
-		}
-	}
-
-	// 2. Verify green is healthy.
-	if target.HealthCheck != nil {
-		if err := checkHealth(ctx, target, 0, replicas); err != nil {
-			// Tear down the unhealthy green set.
-			for i := 0; i < replicas; i++ {
-				_ = stopReplica(ctx, target, i)
-			}
-			return fmt.Errorf("green health check failed, rolled back: %w", err)
-		}
-	}
-
-	// 3. Switch traffic (atomic pointer swap in a real load balancer).
-	if err := switchTraffic(ctx, current, target); err != nil {
-		return fmt.Errorf("traffic switch failed: %w", err)
-	}
-
-	// 4. Optionally wait before tearing down old (drain connections).
-	if bg.SwapDelay > 0 {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(bg.SwapDelay):
-		}
-	}
-
-	// 5. Tear down old (blue) replicas.
+	var old []Replica
 	if current != nil {
-		oldReplicas := current.Replicas
-		if oldReplicas <= 0 {
-			oldReplicas = 1
+		old = current.Replicas
+	}
+	fresh, err := startHealthy(ctx, infra, target, 0, target.Replicas)
+	if err != nil {
+		return old, err
+	}
+	if err := infra.Route(ctx, evenly(fresh)); err != nil {
+		if len(old) > 0 {
+			_ = infra.Route(context.WithoutCancel(ctx), evenly(old))
 		}
-		for i := 0; i < oldReplicas; i++ {
-			if err := stopReplica(ctx, current, i); err != nil {
-				return fmt.Errorf("stop blue replica %d: %w", i, err)
-			}
-		}
+		stopAll(ctx, infra, fresh)
+		return old, fmt.Errorf("switch traffic: %w", err)
 	}
-
-	return nil
-}
-
-// Rollback switches traffic back to the previous target and removes the
-// failed green deployment.
-func (bg *BlueGreen) Rollback(ctx context.Context, target *DeployTarget) error {
-	if target == nil {
-		return fmt.Errorf("rollback target must not be nil")
+	if len(old) > 0 {
+		_ = pause(ctx, bg.SwapDelay)
+		stopAll(ctx, infra, old)
 	}
-
-	replicas := target.Replicas
-	if replicas <= 0 {
-		replicas = 1
-	}
-
-	// Re-deploy old version.
-	for i := 0; i < replicas; i++ {
-		if err := startReplica(ctx, target, i); err != nil {
-			return fmt.Errorf("rollback start replica %d: %w", i, err)
-		}
-	}
-
-	if err := switchTraffic(ctx, nil, target); err != nil {
-		return fmt.Errorf("rollback traffic switch: %w", err)
-	}
-
-	return nil
+	return fresh, nil
 }
 
 // ---------------------------------------------------------------------------
 // Canary
 // ---------------------------------------------------------------------------
 
-// Canary deploys a small percentage of traffic to the new version, monitors
-// health, and then completes the rollout.
+// Canary sends a growing share of the traffic to the new version and checks its
+// health before every increase.
 type Canary struct {
-	Weight          int           // initial traffic percentage (1-100)
-	StepInterval    time.Duration // time between weight increases
-	StepIncrement   int           // percentage increase per step
-	MonitorDuration time.Duration // how long to watch the canary at each step
+	Weight    int           // share of the first step in percent (1-100)
+	Increment int           // added at every step
+	Interval  time.Duration // time spent at every step
 }
 
 // NewCanary creates a Canary strategy starting at initialWeight percent of
 // traffic.  If initialWeight is out of range it is clamped.
 func NewCanary(initialWeight int) *Canary {
-	if initialWeight < 1 {
-		initialWeight = 1
-	}
-	if initialWeight > 100 {
-		initialWeight = 100
-	}
 	return &Canary{
-		Weight:          initialWeight,
-		StepInterval:    30 * time.Second,
-		StepIncrement:   10,
-		MonitorDuration: 15 * time.Second,
+		Weight:    max(1, min(100, initialWeight)),
+		Increment: 30,
+		Interval:  30 * time.Second,
 	}
 }
 
+// Name returns "canary".
 func (c *Canary) Name() string { return "canary" }
 
-// Execute gradually shifts traffic to the target version.
-func (c *Canary) Execute(ctx context.Context, current, target *DeployTarget) error {
-	if target == nil {
-		return fmt.Errorf("target must not be nil")
+// Execute gradually shifts traffic to the target version. A first deployment
+// has nothing to compare with and gets all traffic at once.
+func (c *Canary) Execute(ctx context.Context, infra Infra, current *Running, target *DeployTarget) ([]Replica, error) {
+	if err := check(target); err != nil {
+		return nil, err
 	}
-
-	canaryReplicas := computeCanaryReplicas(target.Replicas, c.Weight)
-	if canaryReplicas < 1 {
-		canaryReplicas = 1
-	}
-
-	// 1. Deploy canary replicas.
-	for i := 0; i < canaryReplicas; i++ {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("canary deploy cancelled: %w", ctx.Err())
-		default:
+	if current == nil || len(current.Replicas) == 0 {
+		fresh, err := startHealthy(ctx, infra, target, 0, target.Replicas)
+		if err != nil {
+			return nil, err
 		}
-		if err := startReplica(ctx, target, i); err != nil {
-			return fmt.Errorf("start canary replica %d: %w", i, err)
+		if err := infra.Route(ctx, evenly(fresh)); err != nil {
+			stopAll(ctx, infra, fresh)
+			return nil, fmt.Errorf("switch traffic: %w", err)
 		}
+		return fresh, nil
 	}
 
-	// 2. Set initial traffic weight.
-	if err := setTrafficWeight(ctx, target, c.Weight); err != nil {
-		return fmt.Errorf("set canary weight %d: %w", c.Weight, err)
+	old := current.Replicas
+	var fresh []Replica
+	abort := func(err error) ([]Replica, error) {
+		if routeErr := infra.Route(context.WithoutCancel(ctx), evenly(old)); routeErr != nil {
+			err = errors.Join(err, fmt.Errorf("switch traffic back: %w", routeErr))
+		}
+		stopAll(ctx, infra, fresh)
+		return old, err
 	}
 
-	// 3. Monitor canary at initial weight.
-	if target.HealthCheck != nil {
-		if err := monitorCanary(ctx, target, c.MonitorDuration); err != nil {
-			// Abort: remove canary replicas.
-			for i := 0; i < canaryReplicas; i++ {
-				_ = stopReplica(ctx, target, i)
+	for weight := c.Weight; ; weight = min(100, weight+max(1, c.Increment)) {
+		if needed := computeCanaryReplicas(target.Replicas, weight); needed > len(fresh) {
+			more, err := startHealthy(ctx, infra, target, len(fresh), needed)
+			if err != nil {
+				return abort(err)
 			}
-			_ = setTrafficWeight(ctx, target, 0)
-			return fmt.Errorf("canary health failed at weight %d%%: %w", c.Weight, err)
+			fresh = append(fresh, more...)
 		}
-	}
-
-	// 4. Gradually increase weight to 100%.
-	currentWeight := c.Weight
-	for currentWeight < 100 {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("canary promotion cancelled: %w", ctx.Err())
-		case <-time.After(c.StepInterval):
+		if err := infra.Route(ctx, split(old, fresh, weight)); err != nil {
+			return abort(fmt.Errorf("set traffic to %d%%: %w", weight, err))
 		}
-
-		currentWeight += c.StepIncrement
-		if currentWeight > 100 {
-			currentWeight = 100
-		}
-
-		if err := setTrafficWeight(ctx, target, currentWeight); err != nil {
-			return fmt.Errorf("set weight %d: %w", currentWeight, err)
-		}
-
-		// Add replicas to match the weight.
-		needed := computeCanaryReplicas(target.Replicas, currentWeight)
-		for i := canaryReplicas; i < needed; i++ {
-			if err := startReplica(ctx, target, i); err != nil {
-				return fmt.Errorf("scale canary replica %d: %w", i, err)
-			}
-		}
-		canaryReplicas = needed
-
-		// Health-check at new weight.
-		if target.HealthCheck != nil {
-			if err := monitorCanary(ctx, target, c.MonitorDuration); err != nil {
-				return fmt.Errorf("canary health failed at weight %d%%: %w", currentWeight, err)
-			}
-		}
-	}
-
-	// 5. Tear down old replicas.
-	if current != nil {
-		oldReplicas := current.Replicas
-		if oldReplicas <= 0 {
-			oldReplicas = 1
-		}
-		for i := 0; i < oldReplicas; i++ {
-			_ = stopReplica(ctx, current, i)
-		}
-	}
-
-	return nil
-}
-
-// Rollback removes canary replicas and restores full traffic to the previous
-// version.
-func (c *Canary) Rollback(ctx context.Context, target *DeployTarget) error {
-	if target == nil {
-		return fmt.Errorf("rollback target must not be nil")
-	}
-
-	if err := setTrafficWeight(ctx, target, 100); err != nil {
-		return fmt.Errorf("rollback weight reset: %w", err)
-	}
-
-	replicas := target.Replicas
-	if replicas <= 0 {
-		replicas = 1
-	}
-	for i := 0; i < replicas; i++ {
-		if err := startReplica(ctx, target, i); err != nil {
-			return fmt.Errorf("rollback start replica %d: %w", i, err)
-		}
-	}
-	return nil
-}
-
-// ---------------------------------------------------------------------------
-// shared helpers (in production these call the real infra layer)
-// ---------------------------------------------------------------------------
-
-func startReplica(ctx context.Context, t *DeployTarget, index int) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	_ = fmt.Sprintf("starting %s replica %d with image %s on port %d", t.Name, index, t.Image, t.Port+index)
-	return nil
-}
-
-func stopReplica(ctx context.Context, t *DeployTarget, index int) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	return nil
-}
-
-func checkHealth(ctx context.Context, t *DeployTarget, from, to int) error {
-	if t.HealthCheck == nil {
-		return nil
-	}
-	retries := t.HealthCheck.Retries
-	if retries <= 0 {
-		retries = 3
-	}
-	for i := from; i < to; i++ {
-		healthy := false
-		for attempt := 0; attempt < retries; attempt++ {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(t.HealthCheck.Interval):
-			}
-			// Would HTTP GET http://localhost:<port+i><path> here.
-			healthy = true
+		if weight == 100 {
 			break
 		}
-		if !healthy {
-			return fmt.Errorf("replica %d unhealthy after %d attempts", i, retries)
+		if err := pause(ctx, c.Interval); err != nil {
+			return abort(fmt.Errorf("canary cancelled at %d%%: %w", weight, err))
 		}
-	}
-	return nil
-}
-
-func switchTraffic(_ context.Context, _, target *DeployTarget) error {
-	if target == nil {
-		return fmt.Errorf("cannot switch traffic: target is nil")
-	}
-	// In production: update load balancer / service mesh route.
-	return nil
-}
-
-func setTrafficWeight(_ context.Context, target *DeployTarget, weight int) error {
-	if weight < 0 || weight > 100 {
-		return fmt.Errorf("weight %d out of range [0,100]", weight)
-	}
-	_ = fmt.Sprintf("setting traffic weight for %s to %d%%", target.Name, weight)
-	return nil
-}
-
-func monitorCanary(ctx context.Context, target *DeployTarget, duration time.Duration) error {
-	deadline := time.Now().Add(duration)
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case t := <-ticker.C:
-			if t.After(deadline) {
-				return nil // monitoring window passed, canary is healthy
+		for i, r := range fresh {
+			if err := infra.WaitHealthy(ctx, target, r); err != nil {
+				return abort(fmt.Errorf("canary replica %d is not healthy at %d%%: %w", i+1, weight, err))
 			}
-			// Would check error rate, latency, etc.
 		}
 	}
+	stopAll(ctx, infra, old)
+	return fresh, nil
+}
+
+// split gives the new replicas together weight percent of the traffic,
+// whatever the number of replicas on both sides is.
+func split(old, fresh []Replica, weight int) []Backend {
+	var backends []Backend
+	if weight < 100 {
+		for _, r := range old {
+			backends = append(backends, Backend{Address: r.Address, Weight: (100 - weight) * len(fresh)})
+		}
+	}
+	for _, r := range fresh {
+		w := weight * len(old)
+		if weight == 100 {
+			w = 1
+		}
+		backends = append(backends, Backend{Address: r.Address, Weight: w})
+	}
+	return backends
 }
 
 func computeCanaryReplicas(total, weightPct int) int {
-	if total <= 0 {
-		total = 1
-	}
-	n := (total * weightPct) / 100
-	if n < 1 {
-		n = 1
-	}
-	return n
+	return max(1, max(1, total)*weightPct/100)
 }

@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -22,7 +25,7 @@ import (
 
 // K8sClient wraps the Kubernetes clientset with NexusOps-specific operations.
 type K8sClient struct {
-	clientset     *kubernetes.Clientset
+	clientset     kubernetes.Interface
 	dynamicClient dynamic.Interface
 	config        *rest.Config
 }
@@ -36,8 +39,14 @@ type DeploymentConfig struct {
 	Env       map[string]string `json:"env"`
 	Resources ResourceConfig    `json:"resources"`
 	Labels    map[string]string `json:"labels"`
-	Command   []string          `json:"command,omitempty"`
-	Args      []string          `json:"args,omitempty"`
+	// HealthPath is probed over HTTP on the first port; empty means that an open
+	// port is enough.
+	HealthPath    string        `json:"health_path"`
+	HealthPeriod  time.Duration `json:"health_period"`
+	HealthTimeout time.Duration `json:"health_timeout"`
+	HealthRetries int32         `json:"health_retries"`
+	Command       []string      `json:"command,omitempty"`
+	Args          []string      `json:"args,omitempty"`
 }
 
 // ResourceConfig specifies CPU and memory requests/limits.
@@ -50,13 +59,15 @@ type ResourceConfig struct {
 
 // DeploymentStatus reports the current state of a deployment.
 type DeploymentStatus struct {
-	Name              string             `json:"name"`
-	Namespace         string             `json:"namespace"`
-	AvailableReplicas int32              `json:"available_replicas"`
-	ReadyReplicas     int32              `json:"ready_replicas"`
-	UpdatedReplicas   int32              `json:"updated_replicas"`
-	Replicas          int32              `json:"replicas"`
-	Conditions        []DeployCondition  `json:"conditions"`
+	Name              string            `json:"name"`
+	Namespace         string            `json:"namespace"`
+	AvailableReplicas int32             `json:"available_replicas"`
+	ReadyReplicas     int32             `json:"ready_replicas"`
+	UpdatedReplicas   int32             `json:"updated_replicas"`
+	Replicas          int32             `json:"replicas"`   // wanted
+	TotalPods         int32             `json:"total_pods"` // existing, old version included
+	Observed          bool              `json:"observed"`   // the status belongs to the newest change
+	Conditions        []DeployCondition `json:"conditions"`
 }
 
 // DeployCondition mirrors a Kubernetes deployment condition.
@@ -69,11 +80,11 @@ type DeployCondition struct {
 
 // ServiceConfig describes a Kubernetes service to create.
 type ServiceConfig struct {
-	Name       string            `json:"name"`
-	Ports      []ServicePort     `json:"ports"`
-	Selector   map[string]string `json:"selector"`
-	Type       string            `json:"type"` // ClusterIP, NodePort, LoadBalancer
-	Labels     map[string]string `json:"labels"`
+	Name     string            `json:"name"`
+	Ports    []ServicePort     `json:"ports"`
+	Selector map[string]string `json:"selector"`
+	Type     string            `json:"type"` // ClusterIP, NodePort, LoadBalancer
+	Labels   map[string]string `json:"labels"`
 }
 
 // ServicePort maps a service port to a target port.
@@ -102,6 +113,12 @@ func NewInClusterClient() (*K8sClient, error) {
 	return newFromConfig(config)
 }
 
+// NewFromClientset wraps an existing clientset. ApplyManifest is not available
+// on such a client.
+func NewFromClientset(clientset kubernetes.Interface) *K8sClient {
+	return &K8sClient{clientset: clientset}
+}
+
 func newFromConfig(config *rest.Config) (*K8sClient, error) {
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {
@@ -120,22 +137,29 @@ func newFromConfig(config *rest.Config) (*K8sClient, error) {
 	}, nil
 }
 
-// CreateDeployment creates a new deployment in the given namespace.
-func (k *K8sClient) CreateDeployment(ctx context.Context, namespace string, cfg *DeploymentConfig) error {
-	deployment := buildDeployment(cfg)
-	_, err := k.clientset.AppsV1().Deployments(namespace).Create(ctx, deployment, metav1.CreateOptions{})
+// ApplyDeployment creates a deployment, or updates it when it exists.
+func (k *K8sClient) ApplyDeployment(ctx context.Context, namespace string, cfg *DeploymentConfig) error {
+	wanted, err := buildDeployment(cfg)
 	if err != nil {
-		return fmt.Errorf("k8s: creating deployment %s: %w", cfg.Name, err)
+		return err
 	}
-	return nil
-}
-
-// UpdateDeployment applies changes to an existing deployment.
-func (k *K8sClient) UpdateDeployment(ctx context.Context, namespace string, cfg *DeploymentConfig) error {
-	deployment := buildDeployment(cfg)
-	_, err := k.clientset.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
+	api := k.clientset.AppsV1().Deployments(namespace)
+	existing, err := api.Get(ctx, cfg.Name, metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+		_, err = api.Create(ctx, wanted, metav1.CreateOptions{})
+	case err == nil:
+		if existing.Labels["app.kubernetes.io/managed-by"] != "nexusops" {
+			return fmt.Errorf("k8s: deployment %s exists and is not managed by NexusOps", cfg.Name)
+		}
+		existing.Labels = wanted.Labels
+		existing.Spec.Replicas = wanted.Spec.Replicas
+		existing.Spec.Template = wanted.Spec.Template
+		existing.Spec.Strategy = wanted.Spec.Strategy
+		_, err = api.Update(ctx, existing, metav1.UpdateOptions{})
+	}
 	if err != nil {
-		return fmt.Errorf("k8s: updating deployment %s: %w", cfg.Name, err)
+		return fmt.Errorf("k8s: applying deployment %s: %w", cfg.Name, err)
 	}
 	return nil
 }
@@ -169,13 +193,19 @@ func (k *K8sClient) GetDeploymentStatus(ctx context.Context, namespace, name str
 		})
 	}
 
+	replicas := int32(1)
+	if deploy.Spec.Replicas != nil {
+		replicas = *deploy.Spec.Replicas
+	}
 	return &DeploymentStatus{
+		Observed:          deploy.Status.ObservedGeneration >= deploy.Generation,
 		Name:              deploy.Name,
 		Namespace:         deploy.Namespace,
 		AvailableReplicas: deploy.Status.AvailableReplicas,
 		ReadyReplicas:     deploy.Status.ReadyReplicas,
 		UpdatedReplicas:   deploy.Status.UpdatedReplicas,
-		Replicas:          deploy.Status.Replicas,
+		Replicas:          replicas,
+		TotalPods:         deploy.Status.Replicas,
 		Conditions:        conditions,
 	}, nil
 }
@@ -192,14 +222,93 @@ func (k *K8sClient) ScaleDeployment(ctx context.Context, namespace, name string,
 	return nil
 }
 
-// CreateService creates a Kubernetes service in the given namespace.
-func (k *K8sClient) CreateService(ctx context.Context, namespace string, cfg *ServiceConfig) error {
-	svc := buildService(cfg)
-	_, err := k.clientset.CoreV1().Services(namespace).Create(ctx, svc, metav1.CreateOptions{})
+// ApplyService creates a service, or updates its ports when it exists.
+func (k *K8sClient) ApplyService(ctx context.Context, namespace string, cfg *ServiceConfig) error {
+	wanted := buildService(cfg)
+	api := k.clientset.CoreV1().Services(namespace)
+	existing, err := api.Get(ctx, cfg.Name, metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+		_, err = api.Create(ctx, wanted, metav1.CreateOptions{})
+	case err == nil:
+		existing.Spec.Ports = wanted.Spec.Ports
+		existing.Spec.Selector = wanted.Spec.Selector
+		_, err = api.Update(ctx, existing, metav1.UpdateOptions{})
+	}
 	if err != nil {
-		return fmt.Errorf("k8s: creating service %s: %w", cfg.Name, err)
+		return fmt.Errorf("k8s: applying service %s: %w", cfg.Name, err)
 	}
 	return nil
+}
+
+// ApplyIngress sends the traffic for a host name to a port of a service.
+func (k *K8sClient) ApplyIngress(ctx context.Context, namespace, name, host string, port int32) error {
+	pathType := networkingv1.PathTypePrefix
+	spec := networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{
+		Host: host,
+		IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
+			Paths: []networkingv1.HTTPIngressPath{{
+				Path: "/", PathType: &pathType,
+				Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{
+					Name: name, Port: networkingv1.ServiceBackendPort{Number: port},
+				}},
+			}},
+		}},
+	}}}
+	api := k.clientset.NetworkingV1().Ingresses(namespace)
+	existing, err := api.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+		_, err = api.Create(ctx, &networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{
+				"app.kubernetes.io/name": name, "app.kubernetes.io/managed-by": "nexusops",
+			}},
+			Spec: spec,
+		}, metav1.CreateOptions{})
+	case err == nil:
+		existing.Spec.Rules = spec.Rules
+		_, err = api.Update(ctx, existing, metav1.UpdateOptions{})
+	}
+	if err != nil {
+		return fmt.Errorf("k8s: applying ingress %s: %w", name, err)
+	}
+	return nil
+}
+
+// DeleteIngress removes an ingress by name.
+func (k *K8sClient) DeleteIngress(ctx context.Context, namespace, name string) error {
+	err := k.clientset.NetworkingV1().Ingresses(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	if err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("k8s: deleting ingress %s: %w", name, err)
+	}
+	return nil
+}
+
+// PodNames returns the pods that belong to a deployment.
+func (k *K8sClient) PodNames(ctx context.Context, namespace, name string) ([]string, error) {
+	pods, err := k.clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=" + name})
+	if err != nil {
+		return nil, fmt.Errorf("k8s: listing pods of %s: %w", name, err)
+	}
+	names := make([]string, 0, len(pods.Items))
+	for _, pod := range pods.Items {
+		names = append(names, pod.Name)
+	}
+	return names, nil
+}
+
+// FollowPodLogs streams the log of a pod until it ends or ctx is done.
+func (k *K8sClient) FollowPodLogs(ctx context.Context, namespace, pod string, since time.Time) (io.ReadCloser, error) {
+	opts := &corev1.PodLogOptions{Follow: true}
+	if !since.IsZero() {
+		t := metav1.NewTime(since)
+		opts.SinceTime = &t
+	}
+	stream, err := k.clientset.CoreV1().Pods(namespace).GetLogs(pod, opts).Stream(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("k8s: reading log of pod %s: %w", pod, err)
+	}
+	return stream, nil
 }
 
 // DeleteService removes a service by name.
@@ -263,10 +372,10 @@ func (k *K8sClient) ApplyManifest(ctx context.Context, namespace string, manifes
 
 // --- builders ---
 
-func buildDeployment(cfg *DeploymentConfig) *appsv1.Deployment {
-	labels := cfg.Labels
-	if labels == nil {
-		labels = map[string]string{}
+func buildDeployment(cfg *DeploymentConfig) (*appsv1.Deployment, error) {
+	labels := map[string]string{}
+	for k, v := range cfg.Labels {
+		labels[k] = v
 	}
 	labels["app.kubernetes.io/name"] = cfg.Name
 	labels["app.kubernetes.io/managed-by"] = "nexusops"
@@ -288,24 +397,44 @@ func buildDeployment(cfg *DeploymentConfig) *appsv1.Deployment {
 
 	// Resources.
 	resources := corev1.ResourceRequirements{}
-	if cfg.Resources.CPURequest != "" || cfg.Resources.MemoryRequest != "" {
-		resources.Requests = corev1.ResourceList{}
-		if cfg.Resources.CPURequest != "" {
-			resources.Requests[corev1.ResourceCPU] = resource.MustParse(cfg.Resources.CPURequest)
+	for _, r := range []struct {
+		list  *corev1.ResourceList
+		name  corev1.ResourceName
+		value string
+	}{
+		{&resources.Requests, corev1.ResourceCPU, cfg.Resources.CPURequest},
+		{&resources.Requests, corev1.ResourceMemory, cfg.Resources.MemoryRequest},
+		{&resources.Limits, corev1.ResourceCPU, cfg.Resources.CPULimit},
+		{&resources.Limits, corev1.ResourceMemory, cfg.Resources.MemoryLimit},
+	} {
+		if r.value == "" {
+			continue
 		}
-		if cfg.Resources.MemoryRequest != "" {
-			resources.Requests[corev1.ResourceMemory] = resource.MustParse(cfg.Resources.MemoryRequest)
+		quantity, err := resource.ParseQuantity(r.value)
+		if err != nil {
+			return nil, fmt.Errorf("k8s: %s %q: %w", r.name, r.value, err)
+		}
+		if *r.list == nil {
+			*r.list = corev1.ResourceList{}
+		}
+		(*r.list)[r.name] = quantity
+	}
+
+	// Traffic only reaches a pod once this probe succeeds.
+	var probe *corev1.Probe
+	if len(cfg.Ports) > 0 {
+		handler := corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(cfg.Ports[0])}}
+		if cfg.HealthPath != "" {
+			handler = corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: cfg.HealthPath, Port: intstr.FromInt32(cfg.Ports[0])}}
+		}
+		probe = &corev1.Probe{
+			ProbeHandler:     handler,
+			PeriodSeconds:    int32(cfg.HealthPeriod.Seconds()),
+			TimeoutSeconds:   int32(cfg.HealthTimeout.Seconds()),
+			FailureThreshold: cfg.HealthRetries,
 		}
 	}
-	if cfg.Resources.CPULimit != "" || cfg.Resources.MemoryLimit != "" {
-		resources.Limits = corev1.ResourceList{}
-		if cfg.Resources.CPULimit != "" {
-			resources.Limits[corev1.ResourceCPU] = resource.MustParse(cfg.Resources.CPULimit)
-		}
-		if cfg.Resources.MemoryLimit != "" {
-			resources.Limits[corev1.ResourceMemory] = resource.MustParse(cfg.Resources.MemoryLimit)
-		}
-	}
+	none, one := intstr.FromInt32(0), intstr.FromInt32(1)
 
 	replicas := cfg.Replicas
 	if replicas < 1 {
@@ -319,6 +448,11 @@ func buildDeployment(cfg *DeploymentConfig) *appsv1.Deployment {
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
+			// Old pods stay until new ones are ready.
+			Strategy: appsv1.DeploymentStrategy{
+				Type:          appsv1.RollingUpdateDeploymentStrategyType,
+				RollingUpdate: &appsv1.RollingUpdateDeployment{MaxUnavailable: &none, MaxSurge: &one},
+			},
 			Selector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
 					"app.kubernetes.io/name": cfg.Name,
@@ -331,19 +465,20 @@ func buildDeployment(cfg *DeploymentConfig) *appsv1.Deployment {
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
 						{
-							Name:      cfg.Name,
-							Image:     cfg.Image,
-							Ports:     containerPorts,
-							Env:       envVars,
-							Resources: resources,
-							Command:   cfg.Command,
-							Args:      cfg.Args,
+							Name:           cfg.Name,
+							Image:          cfg.Image,
+							Ports:          containerPorts,
+							Env:            envVars,
+							Resources:      resources,
+							ReadinessProbe: probe,
+							Command:        cfg.Command,
+							Args:           cfg.Args,
 						},
 					},
 				},
 			},
 		},
-	}
+	}, nil
 }
 
 func buildService(cfg *ServiceConfig) *corev1.Service {

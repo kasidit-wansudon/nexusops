@@ -3,110 +3,90 @@ package docker
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/kasidit-wansudon/nexusops/internal/deploy/strategy"
+	"github.com/kasidit-wansudon/nexusops/internal/pkg/docker/dockertest"
 )
 
-func TestNewDeployer(t *testing.T) {
-	d, err := NewDeployer()
-	require.NoError(t, err)
-	assert.NotNil(t, d)
-	assert.NotNil(t, d.client)
-	assert.NotNil(t, d.deployments)
-}
-
-func TestDeployConfig(t *testing.T) {
-	d, err := NewDeployer()
-	require.NoError(t, err)
-
-	ctx := context.Background()
-
-	// Nil config should return an error.
-	_, err = d.Deploy(ctx, nil)
-	assert.Error(t, err)
-
-	// Empty image should return an error.
-	_, err = d.Deploy(ctx, &DeployConfig{Image: ""})
-	assert.Error(t, err)
-
-	// Valid config deploys successfully.
-	config := &DeployConfig{
-		ProjectName: "test-project",
-		Image:       "nginx",
-		Tag:         "latest",
-		Port:        8080,
-		Replicas:    2,
-		Env:         map[string]string{"ENV": "test"},
-		Network:     "test-net",
-	}
-
-	dep, err := d.Deploy(ctx, config)
-	require.NoError(t, err)
-	assert.NotNil(t, dep)
-	assert.Equal(t, "test-project", dep.ProjectName)
-	assert.Equal(t, "nginx:latest", dep.Image)
-	assert.Equal(t, "running", dep.Status)
-	assert.Len(t, dep.Containers, 2)
-	assert.False(t, dep.CreatedAt.IsZero())
-
-	// Verify container info.
-	for i, c := range dep.Containers {
-		assert.NotEmpty(t, c.ID)
-		assert.Equal(t, "running", c.Status)
-		assert.Equal(t, 8080+i, c.Port)
+func target(name, image string) *strategy.DeployTarget {
+	return &strategy.DeployTarget{
+		Name: name, Image: image, Replicas: 2, Port: 8080,
+		Env:         map[string]string{"MODE": "test"},
+		HealthCheck: strategy.HealthCheck{Path: "/health", Interval: 100 * time.Millisecond, Retries: 5},
 	}
 }
 
-func TestDeployConfigDefaultReplicas(t *testing.T) {
-	d, err := NewDeployer()
-	require.NoError(t, err)
-
+func TestRolloutOnDocker(t *testing.T) {
+	daemon := dockertest.New(t)
+	d := NewDeployer(daemon.Client(), "")
+	var routed []strategy.Backend
+	infra := d.Infra(func(_ context.Context, b []strategy.Backend) error { routed = b; return nil })
 	ctx := context.Background()
-	config := &DeployConfig{
-		Image: "alpine",
-		Port:  3000,
-		// Replicas is 0, should default to 1.
-	}
 
-	dep, err := d.Deploy(ctx, config)
+	v1 := target("web-1", "app:1")
+	first, err := strategy.NewRollingUpdate(1).Execute(ctx, infra, nil, v1)
 	require.NoError(t, err)
-	assert.Len(t, dep.Containers, 1)
+	assert.Equal(t, []string{"app:1", "app:1"}, daemon.Containers())
+	assert.Equal(t, []string{"MODE=test"}, daemon.Env("app:1"))
+	require.Len(t, routed, 2)
+	assert.Contains(t, routed[0].Address, "127.0.0.1:")
+
+	second, err := strategy.NewRollingUpdate(1).Execute(ctx, infra, &strategy.Running{Target: v1, Replicas: first}, target("web-2", "app:2"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"app:2", "app:2"}, daemon.Containers())
+
+	// A version that answers 500 must not replace the running one.
+	kept, err := strategy.NewRollingUpdate(1).Execute(ctx, infra, &strategy.Running{Target: target("web-2", "app:2"), Replicas: second}, target("web-3", "broken:3"))
+	require.ErrorContains(t, err, "answered with status 500")
+	assert.Equal(t, second, kept)
+	assert.Equal(t, []string{"app:2", "app:2"}, daemon.Containers())
+
+	for _, r := range kept {
+		require.NoError(t, d.Stop(ctx, r))
+		require.NoError(t, d.Stop(ctx, r), "stopping twice is fine")
+	}
+	assert.Empty(t, daemon.Containers())
 }
 
-func TestDeploymentStatus(t *testing.T) {
-	d, err := NewDeployer()
+func TestImageThatDoesNotExist(t *testing.T) {
+	daemon := dockertest.New(t)
+	_, err := NewDeployer(daemon.Client(), "").Infra(nil).Start(context.Background(), target("web", "missing:1"), 0)
+	require.ErrorContains(t, err, "pull access denied")
+	containers, _, _ := daemon.Leftovers()
+	assert.Zero(t, containers)
+}
+
+func TestAddressInANetwork(t *testing.T) {
+	daemon := dockertest.New(t)
+	r, err := NewDeployer(daemon.Client(), "nexusops").Infra(nil).Start(context.Background(), target("web", "app:1"), 0)
 	require.NoError(t, err)
+	assert.Equal(t, "web-1:8080", r.Address)
+	_, _, networks := daemon.Leftovers()
+	assert.Equal(t, 1, networks)
+}
 
-	ctx := context.Background()
-
-	// Deploy a service.
-	config := &DeployConfig{
-		ProjectName: "status-test",
-		Image:       "busybox",
-		Tag:         "latest",
-		Port:        9090,
-		Replicas:    1,
-	}
-	dep, err := d.Deploy(ctx, config)
+func TestWaitHealthyNoticesACrash(t *testing.T) {
+	daemon := dockertest.New(t)
+	d := NewDeployer(daemon.Client(), "")
+	tgt := target("web", "app:1")
+	tgt.HealthCheck.Interval = 10 * time.Second
+	r, err := d.Infra(nil).Start(context.Background(), tgt, 0)
 	require.NoError(t, err)
-	assert.Equal(t, "running", dep.Status)
+	daemon.Crash("app:1")
+	started := time.Now()
+	assert.ErrorContains(t, d.WaitHealthy(context.Background(), tgt, r), "ended with exit code 1")
+	assert.Less(t, time.Since(started), 3*time.Second)
+}
 
-	// Get status by ID.
-	status, err := d.GetStatus(ctx, dep.ID)
+func TestProbeWithoutPath(t *testing.T) {
+	daemon := dockertest.New(t)
+	d := NewDeployer(daemon.Client(), "")
+	r, err := d.Infra(nil).Start(context.Background(), target("web", "broken:1"), 0)
 	require.NoError(t, err)
-	assert.Equal(t, "running", status.Status)
-	assert.Equal(t, dep.ID, status.ID)
-
-	// Stop the deployment.
-	err = d.Stop(ctx, dep.ID)
-	require.NoError(t, err)
-
-	status, err = d.GetStatus(ctx, dep.ID)
-	require.NoError(t, err)
-	assert.Equal(t, "stopped", status.Status)
-
-	// Nonexistent deployment.
-	_, err = d.GetStatus(ctx, "nonexistent-id")
-	assert.Error(t, err)
+	assert.NoError(t, d.Probe(context.Background(), strategy.HealthCheck{}, r), "the port is open")
+	assert.Error(t, d.Probe(context.Background(), strategy.HealthCheck{Path: "/"}, r))
 }

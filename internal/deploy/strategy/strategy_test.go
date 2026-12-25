@@ -2,216 +2,223 @@ package strategy
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestRollingUpdateName(t *testing.T) {
-	ru := NewRollingUpdate(3)
-	assert.Equal(t, "rolling-update", ru.Name())
+// fakeInfra keeps replicas in memory and writes down every step.
+type fakeInfra struct {
+	live      map[string]string // name -> image
+	log       []string
+	routes    [][]Backend
+	unhealthy func(target *DeployTarget, r Replica) bool
+	onRoute   func(n int) error
 }
 
-func TestRollingUpdateExecute(t *testing.T) {
-	ru := NewRollingUpdate(2)
-	ctx := context.Background()
-	target := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v2",
-		Replicas: 4,
-		Port:     8080,
+func newFake() *fakeInfra { return &fakeInfra{live: map[string]string{}} }
+
+func (f *fakeInfra) Start(_ context.Context, t *DeployTarget, i int) (Replica, error) {
+	name := fmt.Sprintf("%s-%d", t.Name, i+1)
+	if _, exists := f.live[name]; exists {
+		return Replica{}, fmt.Errorf("%s exists", name)
 	}
-	current := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v1",
-		Replicas: 4,
-		Port:     8080,
-	}
-	err := ru.Execute(ctx, current, target)
-	assert.NoError(t, err)
+	f.live[name] = t.Image
+	f.log = append(f.log, "start "+name)
+	return Replica{ID: name, Name: name, Address: name + ":80"}, nil
 }
 
-func TestRollingUpdateNilTarget(t *testing.T) {
-	ru := NewRollingUpdate(1)
-	err := ru.Execute(context.Background(), nil, nil)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "target must not be nil")
+func (f *fakeInfra) Stop(_ context.Context, r Replica) error {
+	delete(f.live, r.Name)
+	f.log = append(f.log, "stop "+r.Name)
+	return nil
 }
 
-func TestRollingUpdateCancelledContext(t *testing.T) {
-	ru := NewRollingUpdate(1)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	target := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v2",
-		Replicas: 3,
-		Port:     8080,
+func (f *fakeInfra) WaitHealthy(_ context.Context, t *DeployTarget, r Replica) error {
+	if f.unhealthy != nil && f.unhealthy(t, r) {
+		return errors.New("status 500")
 	}
-	err := ru.Execute(ctx, nil, target)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "cancelled")
+	return nil
 }
 
-func TestRollingUpdateDefaultBatchSize(t *testing.T) {
-	ru := NewRollingUpdate(0)
-	assert.Equal(t, 1, ru.BatchSize)
-
-	ru2 := NewRollingUpdate(-5)
-	assert.Equal(t, 1, ru2.BatchSize)
+func (f *fakeInfra) Route(_ context.Context, b []Backend) error {
+	for _, backend := range b {
+		name := strings.TrimSuffix(backend.Address, ":80")
+		if _, ok := f.live[name]; !ok {
+			return fmt.Errorf("traffic sent to %s, which does not run", name)
+		}
+	}
+	f.routes = append(f.routes, b)
+	f.log = append(f.log, "route "+share(b))
+	if f.onRoute != nil {
+		return f.onRoute(len(f.routes))
+	}
+	return nil
 }
 
-func TestRollingUpdateRollback(t *testing.T) {
-	ru := NewRollingUpdate(2)
-	target := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v1",
-		Replicas: 2,
-		Port:     8080,
+// share writes the traffic share of the new version ("v2") in percent.
+func share(b []Backend) string {
+	total, fresh := 0, 0
+	for _, x := range b {
+		total += x.Weight
+		if strings.HasPrefix(x.Address, "v2") {
+			fresh += x.Weight
+		}
 	}
-	err := ru.Rollback(context.Background(), target)
-	assert.NoError(t, err)
+	return fmt.Sprintf("%d%%", fresh*100/total)
 }
 
-func TestBlueGreenExecute(t *testing.T) {
-	bg := NewBlueGreen()
-	bg.SwapDelay = 0 // skip delay in tests
-	assert.Equal(t, "blue-green", bg.Name())
-
-	ctx := context.Background()
-	current := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v1",
-		Replicas: 2,
-		Port:     8080,
-	}
-	target := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v2",
-		Replicas: 2,
-		Port:     9090,
-	}
-	err := bg.Execute(ctx, current, target)
-	assert.NoError(t, err)
-}
-
-func TestBlueGreenNilTarget(t *testing.T) {
-	bg := NewBlueGreen()
-	err := bg.Execute(context.Background(), nil, nil)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "target must not be nil")
-}
-
-func TestCanaryExecute(t *testing.T) {
-	c := NewCanary(10)
-	c.StepInterval = 1 * time.Millisecond
-	c.MonitorDuration = 1 * time.Millisecond
-	c.StepIncrement = 50
-	assert.Equal(t, "canary", c.Name())
-
-	ctx := context.Background()
-	current := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v1",
-		Replicas: 4,
-		Port:     8080,
-	}
-	target := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v2",
-		Replicas: 4,
-		Port:     9090,
-	}
-	err := c.Execute(ctx, current, target)
-	assert.NoError(t, err)
-}
-
-func TestCanaryWeightClamping(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    int
-		expected int
-	}{
-		{"below minimum", -5, 1},
-		{"at minimum", 1, 1},
-		{"normal", 50, 50},
-		{"at maximum", 100, 100},
-		{"above maximum", 200, 100},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			c := NewCanary(tc.input)
-			assert.Equal(t, tc.expected, c.Weight)
-		})
-	}
-}
-
-func TestCanaryRollback(t *testing.T) {
-	c := NewCanary(10)
-	target := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v1",
-		Replicas: 2,
-		Port:     8080,
-	}
-	err := c.Rollback(context.Background(), target)
-	assert.NoError(t, err)
-}
-
-func TestCanaryNilTarget(t *testing.T) {
-	c := NewCanary(10)
-	err := c.Execute(context.Background(), nil, nil)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "target must not be nil")
-}
-
-func TestComputeCanaryReplicas(t *testing.T) {
-	tests := []struct {
-		name     string
-		total    int
-		weight   int
-		expected int
-	}{
-		{"10% of 10", 10, 10, 1},
-		{"50% of 10", 10, 50, 5},
-		{"100% of 10", 10, 100, 10},
-		{"10% of 1 rounds up to 1", 1, 10, 1},
-		{"zero total defaults to 1", 0, 50, 1},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			result := computeCanaryReplicas(tc.total, tc.weight)
-			assert.Equal(t, tc.expected, result)
-		})
-	}
-}
-
-func TestStrategyInterface(t *testing.T) {
-	// Verify all strategies implement the Strategy interface.
-	var _ Strategy = NewRollingUpdate(1)
-	var _ Strategy = NewBlueGreen()
-	var _ Strategy = NewCanary(10)
-}
-
-func TestRollingUpdateWithHealthCheck(t *testing.T) {
-	ru := NewRollingUpdate(1)
-	target := &DeployTarget{
-		Name:     "myapp",
-		Image:    "myapp:v2",
-		Replicas: 2,
-		Port:     8080,
-		HealthCheck: &HealthCheck{
-			Path:     "/health",
-			Interval: 1 * time.Millisecond,
-			Timeout:  1 * time.Millisecond,
-			Retries:  1,
-		},
-	}
-	err := ru.Execute(context.Background(), nil, target)
+func deployed(t *testing.T, f *fakeInfra, replicas int) *Running {
+	target := &DeployTarget{Name: "v1", Image: "app:1", Replicas: replicas}
+	got, err := NewBlueGreen().Execute(context.Background(), f, nil, target)
 	require.NoError(t, err)
+	require.Len(t, got, replicas)
+	f.log, f.routes = nil, nil
+	return &Running{Target: target, Replicas: got}
+}
+
+func names(replicas []Replica) []string {
+	var out []string
+	for _, r := range replicas {
+		out = append(out, r.Name)
+	}
+	return out
+}
+
+func quick(name string) Strategy {
+	s, _ := New(name)
+	switch s := s.(type) {
+	case *BlueGreen:
+		s.SwapDelay = 0
+	case *Canary:
+		s.Interval = 0
+	}
+	return s
+}
+
+func TestRollingReplacesOneByOne(t *testing.T) {
+	f := newFake()
+	current := deployed(t, f, 2)
+	got, err := quick("rolling").Execute(context.Background(), f, current, &DeployTarget{Name: "v2", Image: "app:2", Replicas: 2})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"v2-1", "v2-2"}, names(got))
+	assert.Equal(t, []string{
+		"start v2-1", "route 50%", "stop v1-1",
+		"start v2-2", "route 100%", "stop v1-2",
+	}, f.log)
+}
+
+func TestRollingFromManyToOne(t *testing.T) {
+	f := newFake()
+	current := deployed(t, f, 3)
+	_, err := quick("rolling").Execute(context.Background(), f, current, &DeployTarget{Name: "v2", Image: "app:2", Replicas: 1})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"v2-1": "app:2"}, f.live)
+}
+
+func TestBlueGreenSwitchesAtOnce(t *testing.T) {
+	f := newFake()
+	current := deployed(t, f, 2)
+	_, err := quick("blue-green").Execute(context.Background(), f, current, &DeployTarget{Name: "v2", Image: "app:2", Replicas: 2})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"start v2-1", "start v2-2", "route 100%", "stop v1-1", "stop v1-2"}, f.log)
+}
+
+func TestCanaryRaisesTheShare(t *testing.T) {
+	f := newFake()
+	current := deployed(t, f, 3)
+	_, err := quick("canary").Execute(context.Background(), f, current, &DeployTarget{Name: "v2", Image: "app:2", Replicas: 2})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"start v2-1", "route 10%", "route 40%", "route 70%", "start v2-2", "route 100%",
+		"stop v1-1", "stop v1-2", "stop v1-3",
+	}, f.log)
+}
+
+// Whatever the strategy, a version that does not become healthy must leave the
+// old version running in full, with all of the traffic.
+func TestUnhealthyVersionChangesNothing(t *testing.T) {
+	for _, name := range []string{"rolling", "blue-green", "canary"} {
+		for _, failing := range []string{"v2-1", "v2-2"} {
+			t.Run(name+" "+failing, func(t *testing.T) {
+				f := newFake()
+				current := deployed(t, f, 2)
+				f.unhealthy = func(_ *DeployTarget, r Replica) bool { return r.Name == failing }
+				kept, err := quick(name).Execute(context.Background(), f, current, &DeployTarget{Name: "v2", Image: "app:2", Replicas: 2})
+				require.Error(t, err)
+				assert.ElementsMatch(t, []string{"v1-1", "v1-2"}, names(kept))
+				assert.Equal(t, map[string]string{"v1-1": "app:1", "v1-2": "app:1"}, f.live)
+				if len(f.routes) > 0 {
+					last := f.routes[len(f.routes)-1]
+					assert.Len(t, last, 2)
+					assert.Equal(t, "0%", share(last))
+				}
+			})
+		}
+	}
+}
+
+func TestRoutingErrorRestoresTheOldVersion(t *testing.T) {
+	for _, name := range []string{"rolling", "blue-green", "canary"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake()
+			current := deployed(t, f, 2)
+			f.onRoute = func(n int) error {
+				if n == 1 {
+					return errors.New("proxy is down")
+				}
+				return nil
+			}
+			kept, err := quick(name).Execute(context.Background(), f, current, &DeployTarget{Name: "v2", Image: "app:2", Replicas: 2})
+			require.ErrorContains(t, err, "proxy is down")
+			assert.Len(t, kept, 2)
+			assert.Equal(t, map[string]string{"v1-1": "app:1", "v1-2": "app:1"}, f.live)
+		})
+	}
+}
+
+func TestCancelledRollout(t *testing.T) {
+	for _, name := range []string{"rolling", "canary"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake()
+			current := deployed(t, f, 2)
+			ctx, cancel := context.WithCancel(context.Background())
+			f.onRoute = func(n int) error { cancel(); return nil }
+			_, err := quick(name).Execute(ctx, f, current, &DeployTarget{Name: "v2", Image: "app:2", Replicas: 2})
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, map[string]string{"v1-1": "app:1", "v1-2": "app:1"}, f.live)
+		})
+	}
+}
+
+func TestFirstDeploymentThatFailsLeavesNothing(t *testing.T) {
+	for _, name := range []string{"rolling", "blue-green", "canary"} {
+		f := newFake()
+		f.unhealthy = func(*DeployTarget, Replica) bool { return true }
+		kept, err := quick(name).Execute(context.Background(), f, nil, &DeployTarget{Name: "v2", Replicas: 2})
+		assert.Error(t, err)
+		assert.Empty(t, kept)
+		assert.Empty(t, f.live)
+	}
+}
+
+func TestNewAndDefaults(t *testing.T) {
+	_, err := New("big-bang")
+	assert.Error(t, err)
+	for _, name := range []string{"rolling", "blue-green", "canary"} {
+		s, err := New(name)
+		require.NoError(t, err)
+		assert.Equal(t, name, s.Name())
+		_, err = s.Execute(context.Background(), newFake(), nil, nil)
+		assert.ErrorContains(t, err, "target must not be nil")
+	}
+	assert.Equal(t, 1, NewRollingUpdate(0).BatchSize)
+	assert.Equal(t, 1, NewCanary(-5).Weight)
+	assert.Equal(t, 100, NewCanary(150).Weight)
+	assert.Equal(t, 1, computeCanaryReplicas(0, 50))
+	assert.Equal(t, 5, computeCanaryReplicas(10, 50))
 }
