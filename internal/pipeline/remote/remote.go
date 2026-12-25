@@ -140,11 +140,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "job not found", http.StatusNotFound)
 			return
 		}
-		lines := s.logs.GetLogs(parts[1])
-		p.Next = len(lines)
-		if after >= 0 && after < len(lines) {
-			p.Lines = lines[after:]
-		}
+		p.Lines, p.Next = s.logs.LogsFrom(parts[1], after)
 		writeJSON(w, p)
 	case r.Method == http.MethodPost && len(parts) == 3 && parts[0] == "jobs" && parts[2] == "cancel":
 		s.mu.Lock()

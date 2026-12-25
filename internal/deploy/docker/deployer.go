@@ -224,11 +224,8 @@ func (d *Deployer) Usage(ctx context.Context, r strategy.Replica) (cpu, memory f
 	return d.client.Usage(ctx, r.ID)
 }
 
-// FollowLogs copies the output of a replica until it ends or ctx is done.
+// FollowLogs copies the output of a replica until it ends or ctx is done. Every
+// line starts with its time.
 func (d *Deployer) FollowLogs(ctx context.Context, r strategy.Replica, since time.Time, stdout, stderr io.Writer) error {
-	from := ""
-	if !since.IsZero() {
-		from = strconv.FormatInt(since.Unix(), 10)
-	}
-	return d.client.FollowLogs(ctx, r.ID, from, stdout, stderr)
+	return d.client.FollowLogs(ctx, r.ID, pkgdocker.LogOptions{Since: since, Timestamps: true}, stdout, stderr)
 }

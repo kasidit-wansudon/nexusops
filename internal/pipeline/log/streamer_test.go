@@ -1,6 +1,8 @@
 package log
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,4 +137,37 @@ func TestStreamerCapacity(t *testing.T) {
 	// Buffer should have been trimmed to bufferSize.
 	logs := s.GetLogs("pipe-1")
 	assert.Len(t, logs, bufferSize)
+}
+
+func TestPositionsCountDroppedLines(t *testing.T) {
+	s := NewStreamer(5)
+	write := func(line string) { s.Write(&LogEntry{PipelineID: "p", Line: line}) }
+	for i := range 4 {
+		write(fmt.Sprint(i))
+	}
+	lines, next := s.LogsFrom("p", 0)
+	assert.Len(t, lines, 4)
+	assert.Equal(t, 4, next)
+	for i := 4; i < 12; i++ {
+		write(fmt.Sprint(i))
+	}
+	lines, next = s.LogsFrom("p", next)
+	assert.Equal(t, 12, next)
+	assert.Equal(t, "7", lines[0].Line, "4 to 6 are lost")
+	write("12")
+	lines, next = s.LogsFrom("p", next)
+	assert.Equal(t, 13, next)
+	assert.Len(t, lines, 1)
+	assert.Equal(t, "12", lines[0].Line)
+	lines, _ = s.LogsFrom("p", next)
+	assert.Empty(t, lines)
+}
+
+func TestStreamerLimitsTheSize(t *testing.T) {
+	s := NewStreamer(100000)
+	line := strings.Repeat("x", 16*1024)
+	for range 2 * maxBytes / len(line) {
+		s.Write(&LogEntry{PipelineID: "p", Line: line})
+	}
+	assert.Len(t, s.GetLogs("p"), maxBytes/len(line))
 }

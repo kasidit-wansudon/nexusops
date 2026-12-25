@@ -39,12 +39,35 @@ type subscriber struct {
 	done chan struct{}
 }
 
+// maxBytes limits the output that is kept per pipeline, whatever its number of
+// lines is.
+const maxBytes = 64 << 20
+
+// history is the output of one pipeline. Its oldest lines are dropped when it
+// gets too long; lines are counted from the first one that was ever written.
+type history struct {
+	lines   []*LogEntry
+	dropped int
+	bytes   int
+}
+
+func (h *history) add(entry *LogEntry, maxLines, maxBytes int) {
+	h.lines = append(h.lines, entry)
+	h.bytes += len(entry.Line)
+	for len(h.lines) > maxLines || (h.bytes > maxBytes && len(h.lines) > 1) {
+		h.bytes -= len(h.lines[0].Line)
+		h.lines[0] = nil
+		h.lines = h.lines[1:]
+		h.dropped++
+	}
+}
+
 // Streamer fans out log entries to subscribers and maintains a per-pipeline
 // ring buffer so that late joiners can catch up with recent output.
 type Streamer struct {
 	bufferSize  int
 	subscribers map[string][]*subscriber
-	buffer      map[string][]*LogEntry
+	buffer      map[string]*history
 	mu          sync.RWMutex
 }
 
@@ -57,7 +80,7 @@ func NewStreamer(bufferSize int) *Streamer {
 	return &Streamer{
 		bufferSize:  bufferSize,
 		subscribers: make(map[string][]*subscriber),
-		buffer:      make(map[string][]*LogEntry),
+		buffer:      make(map[string]*history),
 	}
 }
 
@@ -77,13 +100,11 @@ func (s *Streamer) Write(entry *LogEntry) {
 
 	// Append to buffer, trimming if necessary.
 	buf := s.buffer[entry.PipelineID]
-	buf = append(buf, entry)
-	if len(buf) > s.bufferSize {
-		// Drop oldest entries to stay within the limit.
-		excess := len(buf) - s.bufferSize
-		buf = buf[excess:]
+	if buf == nil {
+		buf = &history{}
+		s.buffer[entry.PipelineID] = buf
 	}
-	s.buffer[entry.PipelineID] = buf
+	buf.add(entry, s.bufferSize, maxBytes)
 
 	// Fan out to subscribers.
 	subs := s.subscribers[entry.PipelineID]
@@ -119,10 +140,12 @@ func (s *Streamer) Subscribe(pipelineID string) (<-chan *LogEntry, func()) {
 	}
 
 	// Replay buffered entries.
-	for _, entry := range s.buffer[pipelineID] {
-		select {
-		case sub.ch <- entry:
-		default:
+	if buf := s.buffer[pipelineID]; buf != nil {
+		for _, entry := range buf.lines {
+			select {
+			case sub.ch <- entry:
+			default:
+			}
 		}
 	}
 
@@ -143,18 +166,25 @@ func (s *Streamer) Subscribe(pipelineID string) (<-chan *LogEntry, func()) {
 // GetLogs returns a snapshot of all buffered log entries for the given
 // pipeline.
 func (s *Streamer) GetLogs(pipelineID string) []*LogEntry {
+	lines, _ := s.LogsFrom(pipelineID, 0)
+	return lines
+}
+
+// LogsFrom returns the entries from a position on, and the position after the
+// last one. Positions count all entries that were ever written; those that have
+// been dropped are left out.
+func (s *Streamer) LogsFrom(pipelineID string, from int) (lines []*LogEntry, next int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	buf := s.buffer[pipelineID]
 	if buf == nil {
-		return nil
+		return nil, 0
 	}
-
+	next = buf.dropped + len(buf.lines)
+	start := min(max(from-buf.dropped, 0), len(buf.lines))
 	// Return a copy to avoid races.
-	result := make([]*LogEntry, len(buf))
-	copy(result, buf)
-	return result
+	return append([]*LogEntry{}, buf.lines[start:]...), next
 }
 
 // StreamFromReader reads from an io.Reader line-by-line and writes each

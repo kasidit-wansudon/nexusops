@@ -1,6 +1,7 @@
 package log
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -184,4 +185,22 @@ func TestAggregatorCapacity(t *testing.T) {
 	assert.Len(t, tail, 5)
 	// The last entry's timestamp should be the most recent one pushed
 	assert.Equal(t, base.Add(14*time.Second), tail[len(tail)-1].Timestamp)
+}
+
+func TestAggregatorLimitsTheSize(t *testing.T) {
+	a := NewAggregator(100000)
+	line := strings.Repeat("x", 16*1024)
+	for range 3 * maxBytes / len(line) {
+		a.Push(&LogEntry{Service: "web", Message: line})
+	}
+	a.Push(&LogEntry{Service: "web", Message: "last"})
+	for _, list := range [][]*LogEntry{a.buffer, a.Tail("web", 0)} {
+		size := 0
+		for _, e := range list {
+			size += len(e.Message)
+		}
+		assert.LessOrEqual(t, size, maxBytes)
+		assert.Greater(t, size, maxBytes/2)
+		assert.Equal(t, "last", list[len(list)-1].Message)
+	}
 }

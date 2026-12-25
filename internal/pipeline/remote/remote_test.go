@@ -17,10 +17,12 @@ import (
 	"github.com/kasidit-wansudon/nexusops/internal/pkg/docker/dockertest"
 )
 
-func newPair(t *testing.T) *Client {
+func newPair(t *testing.T) *Client { return newPairWith(t, 1000) }
+
+func newPairWith(t *testing.T, lines int) *Client {
 	store, err := artifact.NewStore(t.TempDir())
 	require.NoError(t, err)
-	logs := logpkg.NewStreamer(1000)
+	logs := logpkg.NewStreamer(lines)
 	local := Local{Runner: runner.NewRunner(dockertest.New(t).Client(), logs, store, nil), Store: store}
 	server := httptest.NewServer(NewServer(local, logs, "secret", 1))
 	t.Cleanup(server.Close)
@@ -64,6 +66,25 @@ func TestRemoteRun(t *testing.T) {
 
 	res = c.Execute(context.Background(), testJob("r1", "true"), nil)
 	assert.Contains(t, res.Error, "exists already")
+}
+
+// The end of a long output, with the error in it, is what somebody looks for.
+func TestOutputThatIsLongerThanTheMemoryOfTheRunner(t *testing.T) {
+	c := newPairWith(t, 10)
+	res := c.Execute(context.Background(), runner.Job{ID: "r1", Project: "demo", Config: `
+name: demo
+stages:
+  - name: test
+    steps:
+      - {name: first, image: alpine, commands: ["seq 1 25"]}
+      - {name: wait, image: alpine, commands: ["sleep 0.3"]}
+      - {name: last, image: alpine, commands: ["echo the reason; exit 1"]}
+`}, nil)
+	require.Equal(t, runner.StatusFailed, res.Status)
+	lines := c.Logs.GetLogs("r1")
+	require.Greater(t, len(lines), 2)
+	assert.Equal(t, "25", lines[len(lines)-3].Line)
+	assert.Equal(t, "the reason", lines[len(lines)-2].Line)
 }
 
 func TestRemoteCancel(t *testing.T) {

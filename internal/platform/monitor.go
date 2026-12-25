@@ -1,7 +1,6 @@
 package platform
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -13,6 +12,7 @@ import (
 	"github.com/kasidit-wansudon/nexusops/internal/deploy/strategy"
 	"github.com/kasidit-wansudon/nexusops/internal/monitor/alert"
 	monitorlog "github.com/kasidit-wansudon/nexusops/internal/monitor/log"
+	"github.com/kasidit-wansudon/nexusops/internal/pkg/lines"
 	"github.com/kasidit-wansudon/nexusops/internal/team/role"
 )
 
@@ -47,19 +47,44 @@ func (s *Service) unwatch(d *Deployment) {
 	s.alerts.RemoveRule("replicas:" + d.ProjectID + "/" + d.Environment)
 }
 
-// follow reads the output of a replica until it ends. The caller holds s.mu.
+// follow reads the output of a replica until it ends, which it also does when the
+// container is restarted: the next check goes on where this one has stopped. The
+// caller holds s.mu.
 func (s *Service) follow(d *Deployment, id, name string, read func(ctx context.Context, since time.Time, out, errOut io.Writer) error) {
 	if s.followers[id] != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.followers[id] = cancel
+	since, known := s.readUpTo[id]
+	if !known {
+		// After a restart of the server the last minutes are enough.
+		since = time.Now().Add(-10 * time.Minute)
+	}
 	service := LogService(d.ProjectID, d.Environment)
 	labels := map[string]string{"replica": name, "version": fmt.Sprintf("v%d", d.Version)}
-	// After a restart of the server the last minutes are enough.
-	since := time.Now().Add(-10 * time.Minute)
 	go func() {
-		out, errOut := s.logWriter(service, labels), s.logWriter(service, labels)
+		last := since // both writers are called by the same goroutine
+		writer := func() io.WriteCloser {
+			at := time.Now() // of the last line, for the pieces of a long one
+			return lines.NewWriter(func(line string) {
+				if stamp, text, ok := strings.Cut(line, " "); ok {
+					if t, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
+						at, line = t, text
+					}
+				}
+				if line == "" || !at.After(since) {
+					return
+				}
+				if at.After(last) {
+					last = at
+				}
+				s.Logs.Push(&monitorlog.LogEntry{
+					Timestamp: at, Level: logLevel(line), Service: service, Message: line, Labels: labels,
+				})
+			})
+		}
+		out, errOut := writer(), writer()
 		err := read(ctx, since, out, errOut)
 		out.Close()
 		errOut.Close()
@@ -69,6 +94,7 @@ func (s *Service) follow(d *Deployment, id, name string, read func(ctx context.C
 		cancel()
 		s.mu.Lock()
 		delete(s.followers, id)
+		s.readUpTo[id] = last
 		s.mu.Unlock()
 	}()
 }
@@ -93,27 +119,6 @@ func logLevel(line string) monitorlog.Level {
 	}
 	// Also for lines on stderr: many programs write their whole log there.
 	return monitorlog.LevelInfo
-}
-
-// logWriter turns output into log entries.
-func (s *Service) logWriter(service string, labels map[string]string) io.WriteCloser {
-	pr, pw := io.Pipe()
-	go func() {
-		reader := bufio.NewReaderSize(pr, 64*1024)
-		for {
-			line, err := reader.ReadString('\n')
-			if line = strings.TrimRight(line, "\r\n"); line != "" {
-				s.Logs.Push(&monitorlog.LogEntry{
-					Timestamp: time.Now(), Level: logLevel(line),
-					Service: service, Message: line, Labels: labels,
-				})
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	return pw
 }
 
 // monitor checks everything that runs, again and again.

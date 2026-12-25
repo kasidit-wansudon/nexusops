@@ -323,7 +323,7 @@ func (s *Service) logPath(run string) string {
 
 // keepLog moves the output of a finished run from memory to a file.
 func (s *Service) keepLog(run string) {
-	lines := s.RunLogs.GetLogs(run)
+	lines, end := s.RunLogs.LogsFrom(run, 0)
 	if len(lines) == 0 {
 		return
 	}
@@ -335,17 +335,18 @@ func (s *Service) keepLog(run string) {
 		s.logf("log of run %s: %v", run, err)
 		return
 	}
+	// Whoever is reading it now goes on at the same line in the file.
+	if lost := end - len(lines); lost > 0 {
+		s.mu.Lock()
+		s.logStart[run] = lost
+		s.mu.Unlock()
+	}
 	s.RunLogs.Flush(run)
 }
 
 // RunLog returns the output of a run, optionally of one step only.
 func (s *Service) RunLog(run, step string) []*pipelinelog.LogEntry {
-	lines := s.RunLogs.GetLogs(run)
-	if len(lines) == 0 {
-		if data, err := os.ReadFile(s.logPath(run)); err == nil {
-			_ = json.Unmarshal(data, &lines)
-		}
-	}
+	lines, _ := s.RunLogFrom(run, 0)
 	out := make([]*pipelinelog.LogEntry, 0, len(lines))
 	for _, l := range lines {
 		if step == "" || l.StepName == step {
@@ -353,6 +354,24 @@ func (s *Service) RunLog(run, step string) []*pipelinelog.LogEntry {
 		}
 	}
 	return out
+}
+
+// RunLogFrom returns the output of a run from a line on, and the number of the
+// line that comes next. Lines that were dropped because there are too many are
+// counted but left out.
+func (s *Service) RunLogFrom(run string, from int) (lines []*pipelinelog.LogEntry, next int) {
+	if lines, next = s.RunLogs.LogsFrom(run, from); next > 0 {
+		return lines, next
+	}
+	data, err := os.ReadFile(s.logPath(run))
+	if err != nil || json.Unmarshal(data, &lines) != nil {
+		return nil, from
+	}
+	s.mu.Lock()
+	start := s.logStart[run]
+	s.mu.Unlock()
+	next = start + len(lines)
+	return lines[min(max(from-start, 0), len(lines)):], next
 }
 
 // Run returns one pipeline run.

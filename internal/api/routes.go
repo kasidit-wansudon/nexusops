@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	monitorlog "github.com/kasidit-wansudon/nexusops/internal/monitor/log"
+	pipelinelog "github.com/kasidit-wansudon/nexusops/internal/pipeline/log"
 	"github.com/kasidit-wansudon/nexusops/internal/platform"
 	"github.com/kasidit-wansudon/nexusops/internal/team/role"
 )
@@ -244,7 +245,7 @@ func (a *server) pipelineRoutes(r *gin.RouterGroup) {
 // that carries the final state.
 func (a *server) streamRun(c *gin.Context, run *platform.Run) {
 	out := openStream(c)
-	sent := 0
+	next := 0
 	quiet := time.Now()
 	for {
 		// Ask for the state first: what is written afterwards is still sent in
@@ -253,13 +254,15 @@ func (a *server) streamRun(c *gin.Context, run *platform.Run) {
 		if err != nil {
 			return
 		}
-		lines := a.RunLog(run.ID, "")
-		for ; sent < len(lines); sent++ {
-			if !out.send("", lines[sent]) {
+		var lines []*pipelinelog.LogEntry
+		lines, next = a.RunLogFrom(run.ID, next)
+		for _, line := range lines {
+			if !out.write("", line) {
 				return
 			}
 			quiet = time.Now()
 		}
+		c.Writer.Flush()
 		if current.Ended() {
 			out.send("end", gin.H{"status": current.Status})
 			return

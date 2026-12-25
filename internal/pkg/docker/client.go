@@ -383,11 +383,21 @@ func (d *DockerClient) CopyTo(ctx context.Context, id, dir string, archive io.Re
 	return nil
 }
 
+// LogOptions selects the output of a container.
+type LogOptions struct {
+	Since      time.Time // zero: everything
+	Timestamps bool      // every line starts with its time (RFC 3339) and a space
+}
+
 // FollowLogs writes the output of a container to stdout and stderr until the
-// container stops or ctx ends. since is empty or a timestamp Docker accepts.
-func (d *DockerClient) FollowLogs(ctx context.Context, id, since string, stdout, stderr io.Writer) error {
+// container stops or ctx ends.
+func (d *DockerClient) FollowLogs(ctx context.Context, id string, o LogOptions, stdout, stderr io.Writer) error {
+	since := ""
+	if !o.Since.IsZero() {
+		since = o.Since.UTC().Format(time.RFC3339Nano)
+	}
 	rc, err := d.cli.ContainerLogs(ctx, id, container.LogsOptions{
-		ShowStdout: true, ShowStderr: true, Follow: true, Since: since,
+		ShowStdout: true, ShowStderr: true, Follow: true, Since: since, Timestamps: o.Timestamps,
 	})
 	if err != nil {
 		return fmt.Errorf("docker: getting logs for container %s: %w", id, err)

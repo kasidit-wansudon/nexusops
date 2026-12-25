@@ -74,6 +74,8 @@ type Service struct {
 	cancels   map[string]context.CancelFunc // run ID -> cancel
 	routes    map[string]Route              // subdomain -> wanted route
 	followers map[string]context.CancelFunc // replica ID -> stop reading its log
+	readUpTo  map[string]time.Time          // replica ID -> time of the last line that was read
+	logStart  map[string]int                // run ID -> lines its log has lost at the beginning, if any
 	seenAcks  map[string]string             // alert ID -> user who has seen it
 	dockerErr error                         // result of the last ping
 }
@@ -112,7 +114,8 @@ func New(cfg *config.AppConfig, opts Options) (s *Service, newAdminKey string, e
 		events: activity.NewFeed(maxEvents), roles: role.DefaultRoles(),
 		slot: make(chan struct{}, cfg.MaxRuns), busy: map[string]bool{}, cancels: map[string]context.CancelFunc{},
 		waiting: map[string]*waitingBuild{}, closing: map[string]bool{},
-		routes: map[string]Route{}, followers: map[string]context.CancelFunc{}, seenAcks: map[string]string{},
+		routes: map[string]Route{}, followers: map[string]context.CancelFunc{}, readUpTo: map[string]time.Time{},
+		logStart: map[string]int{}, seenAcks: map[string]string{},
 	}
 	if opts.Docker != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -384,6 +387,7 @@ func (s *Service) DeleteProject(ctx context.Context, a Actor, id string) error {
 	for _, r := range s.state.Runs {
 		if r.ProjectID == id {
 			_ = os.Remove(s.logPath(r.ID))
+			delete(s.logStart, r.ID)
 			continue
 		}
 		runs = append(runs, r)

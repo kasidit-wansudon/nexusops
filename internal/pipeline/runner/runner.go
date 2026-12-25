@@ -5,7 +5,6 @@ package runner
 
 import (
 	"archive/tar"
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -25,6 +24,7 @@ import (
 	logpkg "github.com/kasidit-wansudon/nexusops/internal/pipeline/log"
 	"github.com/kasidit-wansudon/nexusops/internal/pipeline/parser"
 	"github.com/kasidit-wansudon/nexusops/internal/pkg/docker"
+	"github.com/kasidit-wansudon/nexusops/internal/pkg/lines"
 	projectconfig "github.com/kasidit-wansudon/nexusops/internal/project/config"
 )
 
@@ -123,7 +123,8 @@ type run struct {
 	*Runner
 	job      Job
 	volume   string
-	checkout string // id of the stopped checkout container, used to read files of the workspace
+	checkout string   // id of the stopped checkout container, used to read files of the workspace
+	secrets  []string // longest first
 	mask     *strings.Replacer
 	onStep   func(StepResult)
 
@@ -136,11 +137,12 @@ type run struct {
 // says how the run ended.
 func (r *Runner) Execute(ctx context.Context, job Job, onStep func(StepResult)) *PipelineResult {
 	x := &run{
-		Runner: r,
-		job:    job,
-		volume: "nexusops-run-" + job.ID,
-		mask:   maskSecrets(job.Env),
-		onStep: onStep,
+		Runner:  r,
+		job:     job,
+		volume:  "nexusops-run-" + job.ID,
+		secrets: secretsOf(job.Env),
+		mask:    maskSecrets(job.Env),
+		onStep:  onStep,
 		result: &PipelineResult{
 			PipelineID: job.ID,
 			Status:     StatusRunning,
@@ -475,8 +477,11 @@ func (x *run) container(ctx context.Context, step string, cfg docker.ContainerCo
 		return id, 0, err
 	}
 
-	stdout, stderr := x.lineWriter(step, logpkg.StreamStdout), x.lineWriter(step, logpkg.StreamStderr)
-	logErr := x.docker.FollowLogs(ctx, id, "", stdout, stderr)
+	writer := func(stream string) io.WriteCloser {
+		return lines.NewWriter(func(line string) { x.log(step, stream, line) }, x.secrets...)
+	}
+	stdout, stderr := writer(logpkg.StreamStdout), writer(logpkg.StreamStderr)
+	logErr := x.docker.FollowLogs(ctx, id, docker.LogOptions{}, stdout, stderr)
 	stdout.Close()
 	stderr.Close()
 	if logErr != nil && ctx.Err() == nil {
@@ -624,42 +629,11 @@ func (x *run) log(step, stream, line string) {
 	}
 }
 
-// lineWriter returns a writer that turns output into log lines.
-func (x *run) lineWriter(step, stream string) *lineWriter {
-	pr, pw := io.Pipe()
-	w := &lineWriter{PipeWriter: pw, done: make(chan struct{})}
-	go func() {
-		defer close(w.done)
-		reader := bufio.NewReaderSize(pr, 64*1024)
-		for {
-			line, err := reader.ReadString('\n')
-			if line = strings.TrimRight(line, "\r\n"); line != "" || err == nil {
-				x.log(step, stream, line)
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	return w
-}
-
-type lineWriter struct {
-	*io.PipeWriter
-	done chan struct{}
-}
-
-func (w *lineWriter) Close() error {
-	err := w.PipeWriter.Close()
-	<-w.done
-	return err
-}
-
-// maskSecrets hides the values of the project's variables in the log, line by
-// line because the log is written that way. Short values are left alone, they
-// would hide ordinary words. Long values come first: the replacer takes the first
-// that fits, and one value can be the beginning of another.
-func maskSecrets(env map[string]string) *strings.Replacer {
+// secretsOf returns the values of the project's variables that are hidden in the
+// log, line by line because the log is written that way. Short values are left
+// alone, they would hide ordinary words. Long values come first: the replacer
+// takes the first that fits, and one value can be the beginning of another.
+func secretsOf(env map[string]string) []string {
 	var values []string
 	for _, v := range env {
 		for _, line := range strings.Split(v, "\n") {
@@ -669,6 +643,11 @@ func maskSecrets(env map[string]string) *strings.Replacer {
 		}
 	}
 	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	return values
+}
+
+func maskSecrets(env map[string]string) *strings.Replacer {
+	values := secretsOf(env)
 	pairs := make([]string, 0, 2*len(values))
 	for _, v := range values {
 		pairs = append(pairs, v, "***")

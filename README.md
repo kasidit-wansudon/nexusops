@@ -142,8 +142,9 @@ wrong path for nexusctl, so there is no release yet.
   to a registry.
 - Steps are containers without access to Docker, but not a sandbox for strangers' code. Pull
   requests from forks are not built.
-- Logs of services stay in memory (the last 20,000 lines); output of pipelines is kept for 100
-  runs per project, up to 50,000 lines each.
+- Logs of services stay in memory (the last 20,000 lines of each, at most 64 MB); output of
+  pipelines is kept for 100 runs per project, the last 50,000 lines and 64 MB of each. A line longer
+  than 16 KB comes in pieces.
 - The manifests in `deploy/k8s` are checked against the Kubernetes schemas and the Terraform
   code with `terraform validate`; neither has been applied to a real cluster.
 

@@ -137,7 +137,8 @@ func (d *Deployer) Pods(ctx context.Context, name string) ([]string, error) {
 	return d.client.PodNames(ctx, d.namespace, name)
 }
 
-// FollowLogs copies the log of a pod until it ends or ctx is done.
+// FollowLogs copies the log of a pod until it ends or ctx is done. Every line
+// starts with its time.
 func (d *Deployer) FollowLogs(ctx context.Context, pod string, since time.Time, out io.Writer) error {
 	stream, err := d.client.FollowPodLogs(ctx, d.namespace, pod, since)
 	if err != nil {

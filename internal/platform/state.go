@@ -158,6 +158,7 @@ func (s *Service) trim() {
 			kept = append(kept, r)
 		} else {
 			_ = os.Remove(s.logPath(r.ID))
+			delete(s.logStart, r.ID)
 		}
 	}
 	reverse(kept)

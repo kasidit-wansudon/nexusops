@@ -54,6 +54,8 @@ type Aggregator struct {
 	mu            sync.RWMutex
 	buffer        []*LogEntry
 	streams       map[string][]*LogEntry // keyed by service
+	bytes         map[string]int         // size of every stream
+	bufferBytes   int
 	maxBufferSize int
 
 	subMu       sync.RWMutex
@@ -69,6 +71,7 @@ func NewAggregator(maxBufferSize int) *Aggregator {
 	return &Aggregator{
 		buffer:        make([]*LogEntry, 0, maxBufferSize),
 		streams:       make(map[string][]*LogEntry),
+		bytes:         make(map[string]int),
 		maxBufferSize: maxBufferSize,
 		subscribers:   make(map[string][]*subscriber),
 	}
@@ -87,33 +90,33 @@ func (a *Aggregator) Push(entry *LogEntry) {
 
 	a.mu.Lock()
 
-	// Append to global buffer with eviction.
-	if len(a.buffer) >= a.maxBufferSize {
-		// Drop the oldest 10% to amortise eviction cost.
-		drop := a.maxBufferSize / 10
-		if drop == 0 {
-			drop = 1
-		}
-		a.buffer = a.buffer[drop:]
-	}
-	a.buffer = append(a.buffer, entry)
-
-	// Append to per-service stream.
+	a.buffer, a.bufferBytes = a.add(a.buffer, a.bufferBytes, entry)
 	svc := entry.Service
-	stream := a.streams[svc]
-	if len(stream) >= a.maxBufferSize {
-		drop := a.maxBufferSize / 10
-		if drop == 0 {
-			drop = 1
-		}
-		stream = stream[drop:]
-	}
-	a.streams[svc] = append(stream, entry)
+	a.streams[svc], a.bytes[svc] = a.add(a.streams[svc], a.bytes[svc], entry)
 
 	a.mu.Unlock()
 
 	// Notify subscribers.
 	a.fanOut(entry)
+}
+
+// maxBytes limits every list of entries, whatever their number is.
+const maxBytes = 64 << 20
+
+// add appends an entry to a list of the given size in bytes. The oldest entries go
+// when there are too many or when they are too large.
+func (a *Aggregator) add(list []*LogEntry, size int, entry *LogEntry) ([]*LogEntry, int) {
+	size += len(entry.Message)
+	for len(list) >= a.maxBufferSize || (size > maxBytes && len(list) > 0) {
+		// Drop 10% at once to amortise the cost.
+		drop := max(len(list)/10, 1)
+		for i := range drop {
+			size -= len(list[i].Message)
+			list[i] = nil
+		}
+		list = list[drop:]
+	}
+	return append(list, entry), size
 }
 
 // fanOut sends the entry to matching subscribers without holding the main lock.
@@ -326,6 +329,7 @@ func (a *Aggregator) Flush() {
 	defer a.mu.Unlock()
 	a.buffer = make([]*LogEntry, 0, a.maxBufferSize)
 	a.streams = make(map[string][]*LogEntry)
+	a.bytes, a.bufferBytes = make(map[string]int), 0
 }
 
 // Len returns the total number of entries in the global buffer.

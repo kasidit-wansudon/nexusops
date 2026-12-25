@@ -313,3 +313,23 @@ stages:
 	require.Len(t, f.daemon.Networks, 2)
 	assert.NotEqual(t, f.daemon.Networks[0], f.daemon.Networks[1])
 }
+
+func TestOutputWithoutLineEnds(t *testing.T) {
+	f := newFixture(t)
+	res := f.Execute(context.Background(), Job{ID: "r1", Project: "demo", Env: map[string]string{"TOKEN": "s3cret-value"}, Config: `
+name: demo
+stages:
+  - name: test
+    steps:
+      - {name: one, image: alpine, commands: ["head -c 16378 /dev/zero | tr '\\0' x", "printf %s $TOKEN", "head -c 1000000 /dev/zero | tr '\\0' y"]}
+`}, nil)
+	require.Equal(t, StatusSuccess, res.Status, res.Error)
+	lines := f.logs.GetLogs("r1")
+	require.Greater(t, len(lines), 60)
+	all := ""
+	for _, l := range lines {
+		assert.LessOrEqual(t, len(l.Line), 16*1024)
+		all += l.Line
+	}
+	assert.Contains(t, all, "x***y")
+}

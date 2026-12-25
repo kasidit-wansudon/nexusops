@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -410,4 +411,67 @@ func TestPullRequestClosedWhileItIsDeployed(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return i.running("shop", "pr-7") == nil && len(i.docker.Containers()) == 0
 	}, 10*time.Second, 50*time.Millisecond)
+}
+
+// messages returns the output of the service in production.
+func (i *installation) messages() []string {
+	var lines []struct {
+		Message   string
+		Timestamp time.Time
+	}
+	i.admins("GET", "/api/v1/projects/shop/logs", nil, &lines)
+	out := []string{}
+	for n, l := range lines {
+		out = append(out, l.Message)
+		if n > 0 && l.Timestamp.Before(lines[n-1].Timestamp) {
+			i.t.Error("the lines are not in order")
+		}
+	}
+	return out
+}
+
+func TestEveryLineOfACrashingServiceIsLoggedOnce(t *testing.T) {
+	i := install(t)
+	i.project("shop")
+	require.Equal(t, platform.DeployActive, i.deploy("shop", with(spec, "image", "app:1", "replicas", 1)).Status)
+	start := []string{"INFO listening", "ERROR first request failed"}
+	require.Eventually(t, func() bool { return len(i.messages()) == 2 }, 5*time.Second, 10*time.Millisecond)
+
+	i.docker.Crash("app:1")
+	for range 5 {
+		i.service.Check(context.Background())
+		time.Sleep(30 * time.Millisecond)
+	}
+	assert.Equal(t, start, i.messages())
+
+	i.docker.Restart("app:1")
+	i.service.Check(context.Background())
+	require.Eventually(t, func() bool { return len(i.messages()) >= 4 }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, append(start, start...), i.messages())
+}
+
+// The memory of the test installation holds 1000 lines per run.
+func TestTheEndOfALongOutput(t *testing.T) {
+	i := install(t)
+	i.shopRepository()
+	var run platform.Run
+	require.Equal(t, 202, i.admins("POST", "/api/v1/projects/shop/pipelines", map[string]string{"config": `
+name: shop
+stages:
+  - name: test
+    steps:
+      - {name: first, image: alpine, commands: ["seq 1 1500"]}
+      - {name: wait, image: alpine, commands: ["sleep 1"]}
+      - {name: last, image: alpine, commands: ["echo the reason; exit 1"]}
+`}, &run))
+	req, _ := http.NewRequest("GET", i.server.URL+"/api/v1/pipelines/"+run.ID+"/logs/stream", nil)
+	req.Header.Set("Authorization", "Bearer nxo_"+adminKey)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(string(data), `"line":"1500"`))
+	assert.Equal(t, 1, strings.Count(string(data), `"line":"the reason"`))
+	assert.Contains(t, string(data), `event: end`)
 }

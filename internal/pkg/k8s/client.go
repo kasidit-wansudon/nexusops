@@ -299,9 +299,10 @@ func (k *K8sClient) PodNames(ctx context.Context, namespace, name string) ([]str
 	return names, nil
 }
 
-// FollowPodLogs streams the log of a pod until it ends or ctx is done.
+// FollowPodLogs streams the log of a pod until it ends or ctx is done. Every line
+// starts with its time (RFC 3339) and a space.
 func (k *K8sClient) FollowPodLogs(ctx context.Context, namespace, pod string, since time.Time) (io.ReadCloser, error) {
-	opts := &corev1.PodLogOptions{Follow: true}
+	opts := &corev1.PodLogOptions{Follow: true, Timestamps: true}
 	if !since.IsZero() {
 		t := metav1.NewTime(since)
 		opts.SinceTime = &t

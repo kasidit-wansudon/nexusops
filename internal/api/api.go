@@ -337,6 +337,12 @@ func openStream(c *gin.Context) stream {
 }
 
 func (s stream) send(event string, value any) bool {
+	defer s.c.Writer.Flush()
+	return s.write(event, value)
+}
+
+// write does not send at once, so that many events travel together.
+func (s stream) write(event string, value any) bool {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return false
@@ -345,7 +351,6 @@ func (s stream) send(event string, value any) bool {
 		fmt.Fprintf(s.c.Writer, "event: %s\n", event)
 	}
 	_, err = fmt.Fprintf(s.c.Writer, "data: %s\n\n", data)
-	s.c.Writer.Flush()
 	return err == nil
 }
 
