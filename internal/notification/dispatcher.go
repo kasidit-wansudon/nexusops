@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/smtp"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -339,6 +341,10 @@ type Dispatcher struct {
 	mu        sync.RWMutex
 	historyMu sync.Mutex
 	workers   int
+
+	// OnError is told when a queued notification could not be sent; nil ignores
+	// it. Set it before the dispatcher is started.
+	OnError func(err error)
 }
 
 // NewDispatcher creates a Dispatcher with the specified number of background workers.
@@ -395,7 +401,7 @@ func (d *Dispatcher) Send(ctx context.Context, n *Notification) error {
 	// Send to each resolved channel outside the lock.
 	for _, rc := range resolved {
 		if err := rc.ch.Send(ctx, n); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", rc.name, err))
+			errs = append(errs, fmt.Sprintf("%s: %v", rc.name, WithoutAddress(err)))
 		}
 	}
 
@@ -409,6 +415,16 @@ func (d *Dispatcher) Send(ctx context.Context, n *Notification) error {
 	n.Status = StatusSent
 	d.recordHistory(n)
 	return nil
+}
+
+// WithoutAddress removes the address from an error of an HTTP request. The one of
+// a Slack or Discord webhook is a secret.
+func WithoutAddress(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) {
+		return failed.Err
+	}
+	return err
 }
 
 // SendAsync queues a notification for asynchronous delivery by the worker pool.
@@ -433,7 +449,9 @@ func (d *Dispatcher) Start(ctx context.Context) {
 					if !ok {
 						return
 					}
-					_ = d.Send(ctx, n)
+					if err := d.Send(ctx, n); err != nil && d.OnError != nil {
+						d.OnError(err)
+					}
 				}
 			}
 		}()

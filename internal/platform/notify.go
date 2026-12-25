@@ -13,6 +13,10 @@ import (
 
 // setUpNotifications connects the channels named in the settings.
 func (s *Service) setUpNotifications() {
+	s.notifier.OnError = func(err error) { s.logf("%v", err) }
+	s.alerts.OnError = func(channel string, err error) {
+		s.logf("alert to %s: %v", channel, notification.WithoutAddress(err))
+	}
 	if u := s.cfg.SlackWebhookURL; u != "" {
 		s.notifier.RegisterChannel("slack", notification.NewSlackNotifier(u, "", "NexusOps", ""))
 		s.alerts.AddChannel("slack", &alert.SlackChannel{WebhookURL: u})
@@ -25,7 +29,7 @@ func (s *Service) setUpNotifications() {
 	}
 	if u := s.cfg.NotifyWebhookURL; u != "" {
 		s.notifier.RegisterChannel("webhook", notification.NewWebhookNotifier(u, s.cfg.NotifySecret, nil))
-		s.alerts.AddChannel("webhook", &alert.WebhookChannel{URL: u})
+		s.alerts.AddChannel("webhook", &alert.WebhookChannel{URL: u, Secret: s.cfg.NotifySecret})
 		s.channels = append(s.channels, "webhook")
 	}
 	s.alerts.AddRule(&alert.Rule{

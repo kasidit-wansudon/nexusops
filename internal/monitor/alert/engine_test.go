@@ -1,6 +1,13 @@
 package alert
 
 import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -160,4 +167,35 @@ func TestAlertChannelTypes(t *testing.T) {
 
 	webhook := &WebhookChannel{URL: "https://example.com/webhook", Headers: map[string]string{"X-Token": "abc"}}
 	assert.Equal(t, "webhook", webhook.Name())
+}
+
+// The receiver checks the signature of all messages with the same secret.
+func TestWebhookAlertsAreSigned(t *testing.T) {
+	received := make(chan bool, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mac := hmac.New(sha256.New, []byte("secret"))
+		mac.Write(body)
+		received <- r.Header.Get("X-Signature-256") == "sha256="+hex.EncodeToString(mac.Sum(nil))
+	}))
+	defer receiver.Close()
+	require.NoError(t, (&WebhookChannel{URL: receiver.URL, Secret: "secret"}).Send(context.Background(), &Alert{ID: "a"}))
+	assert.True(t, <-received)
+}
+
+func TestAlertsThatCannotBeSentAreReported(t *testing.T) {
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }))
+	defer receiver.Close()
+	e := NewEngine()
+	failed := make(chan string, 1)
+	e.OnError = func(channel string, err error) { failed <- channel + ": " + err.Error() }
+	e.AddChannel("webhook", &WebhookChannel{URL: receiver.URL})
+	e.AddRule(&Rule{ID: "r", Condition: "down", Enabled: true, Channels: []string{"webhook"}})
+	e.Evaluate("down", 1)
+	select {
+	case got := <-failed:
+		assert.Equal(t, "webhook: webhook returned status 403", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("nobody was told")
+	}
 }

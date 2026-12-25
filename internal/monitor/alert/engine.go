@@ -5,6 +5,9 @@ package alert
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -184,6 +187,7 @@ func (e *EmailChannel) Send(_ context.Context, alert *Alert) error {
 // arbitrary URL.
 type WebhookChannel struct {
 	URL     string
+	Secret  string // signs the body in X-Signature-256, like the other notifications
 	Headers map[string]string
 }
 
@@ -203,6 +207,11 @@ func (w *WebhookChannel) Send(ctx context.Context, alert *Alert) error {
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range w.Headers {
 		req.Header.Set(k, v)
+	}
+	if w.Secret != "" {
+		mac := hmac.New(sha256.New, []byte(w.Secret))
+		mac.Write(data)
+		req.Header.Set("X-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -234,6 +243,10 @@ type Engine struct {
 	activeAlerts map[string]*Alert // keyed by rule ID
 	channels     map[string]Channel
 	pending      map[string]*pendingViolation // keyed by rule ID
+
+	// OnError is told when an alert could not be sent; nil ignores it. Set it
+	// before the engine is started.
+	OnError func(channel string, err error)
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -358,7 +371,9 @@ func (e *Engine) dispatchAlert(alert *Alert, channelNames []string) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			_ = c.Send(ctx, &a)
+			if err := c.Send(ctx, &a); err != nil && e.OnError != nil {
+				e.OnError(name, err)
+			}
 		}()
 	}
 }

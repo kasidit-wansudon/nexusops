@@ -3,8 +3,10 @@ package notification
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // --- test double ---
@@ -264,4 +266,23 @@ func searchSubstring(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestAddressesDoNotAppearInErrors(t *testing.T) {
+	d := NewDispatcher(1)
+	d.RegisterChannel("slack", NewSlackNotifier("http://127.0.0.1:1/services/T000/secret-part", "", "", ""))
+	failed := make(chan string, 1)
+	d.OnError = func(err error) { failed <- err.Error() }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go d.Start(ctx)
+	d.SendAsync(&Notification{Title: "x", Channels: []string{"slack"}})
+	select {
+	case got := <-failed:
+		if !strings.Contains(got, "slack") || strings.Contains(got, "secret-part") {
+			t.Errorf("error = %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("nobody was told")
+	}
 }
