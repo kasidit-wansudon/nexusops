@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ApiError, Client } from "./api";
-import { gather, keepFollowing, notRunning } from "./output";
+import { gather, keepFollowing, notRunning, withVariables } from "./output";
 import type { Deployment } from "./types";
 
 beforeEach(() => void vi.useFakeTimers());
@@ -75,4 +75,11 @@ test("environments in which nothing runs", () => {
     d("eu", "deploying", 1),
   ];
   expect(notRunning(list, now).map((x) => `${x.environment} v${x.version}`)).toEqual(["qa v2", "eu v1"]);
+});
+
+test("previews that are over do not fill the list of environments", () => {
+  const d = (environment: string, status: string, expires_at?: string) => ({ environment, status, expires_at }) as Deployment;
+  const over = Array.from({ length: 50 }, (_, n) => d(`pr-${n}`, "stopped", "2026-06-15T12:00:00Z"));
+  const list = [...over, d("pr-77", "active", "2026-06-15T12:00:00Z"), d("qa", "failed"), d("staging", "stopped"), d("qa", "failed")];
+  expect(withVariables(list)).toEqual(["pr-77", "qa", "staging"]);
 });

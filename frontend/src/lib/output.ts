@@ -57,3 +57,11 @@ export function notRunning(newestFirst: Deployment[], now = new Date()): Deploym
     return d.status === "deploying" || (d.status === "failed" && !over);
   });
 }
+
+// withVariables returns the environments to choose from when variables are shown.
+// Every pull request had one of its own: those that are over are left out.
+export function withVariables(newestFirst: Deployment[]): string[] {
+  const running = newestFirst.filter((d) => d.status === "active");
+  const lasting = newestFirst.filter((d) => d.expires_at === undefined);
+  return [...new Set([...running, ...lasting].map((d) => d.environment))];
+}

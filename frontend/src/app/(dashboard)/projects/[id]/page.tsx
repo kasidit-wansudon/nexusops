@@ -24,7 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { keepFollowing, notRunning } from "@/lib/output";
+import { keepFollowing, notRunning, withVariables } from "@/lib/output";
 import { useAction, useData, useSession } from "@/lib/session";
 import type { Deployment, LogLine, Project, Run, Team, User, Variable } from "@/lib/types";
 import { formatBytes, formatDate, webAddress } from "@/lib/utils";
@@ -138,7 +138,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                 <Logs path={path} environments={active.map((d) => d.environment)} />
               </TabsContent>
               <TabsContent value="variables">
-                <Variables path={path} environments={deployments.data?.map((d) => d.environment) ?? []} />
+                <Variables path={path} environments={withVariables(deployments.data ?? [])} />
               </TabsContent>
               <TabsContent value="settings" className="space-y-6">
                 <Settings path={path} project={p} onDone={project.reload} />
