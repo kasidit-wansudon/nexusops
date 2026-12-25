@@ -1,0 +1,8 @@
+# golangci-lint 2.x
+version: "2"
+linters:
+  exclusions:
+    presets: [std-error-handling] # Close, Flush and printing
+    rules:
+      - path: (_test\.go|dockertest/)
+        linters: [errcheck]

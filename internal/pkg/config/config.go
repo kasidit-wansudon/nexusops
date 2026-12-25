@@ -142,8 +142,8 @@ func (c *AppConfig) validate() []error {
 	if c.Provider != "docker" && c.Provider != "kubernetes" {
 		errs = append(errs, fmt.Errorf("NEXUS_PROVIDER: %q is neither docker nor kubernetes", c.Provider))
 	}
-	if c.AdminKey != "" && len(c.AdminKey) < 24 {
-		errs = append(errs, errors.New("NEXUS_ADMIN_KEY: use at least 24 characters"))
+	if c.AdminKey != "" && (len(c.AdminKey) < 24 || !strings.HasPrefix(c.AdminKey, "nxo_")) {
+		errs = append(errs, errors.New("NEXUS_ADMIN_KEY: use at least 24 characters, starting with nxo_"))
 	}
 	for name, u := range map[string]string{
 		"NEXUS_PUBLIC_URL": c.PublicURL, "NEXUS_FRONTEND_URL": c.FrontendURL,

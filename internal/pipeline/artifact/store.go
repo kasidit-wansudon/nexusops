@@ -230,21 +230,6 @@ func (s *Store) Cleanup() error {
 	return nil
 }
 
-// calculateChecksum computes a SHA-256 hex digest for the given file path.
-func calculateChecksum(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("open for checksum: %w", err)
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("compute checksum: %w", err)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
 // saveMeta writes artifact metadata as a JSON file.
 func (s *Store) saveMeta(art *Artifact) error {
 	metaPath := filepath.Join(s.basePath, "meta", art.ID+".json")

@@ -67,3 +67,13 @@ func TestParseUsersRejectsUnknownRoles(t *testing.T) {
 	_, err := ParseUsers("github:alice=king")
 	assert.Error(t, err)
 }
+
+func TestAdminKeyNeedsItsPrefix(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("NEXUS_ADMIN_KEY", "0123456789012345678901234567890")
+	_, err := Load()
+	assert.ErrorContains(t, err, "starting with nxo_", "the server would not recognize it as a key")
+	t.Setenv("NEXUS_ADMIN_KEY", "nxo_0123456789012345678901234567")
+	_, err = Load()
+	assert.NoError(t, err)
+}

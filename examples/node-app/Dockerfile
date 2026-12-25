@@ -1,18 +1,18 @@
 # ---- Dependencies Stage ----
-FROM node:20-alpine AS deps
+FROM node:22-alpine AS deps
 
 WORKDIR /app
 
 # Copy only package files first for optimal layer caching.
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json .npmrc ./
 RUN npm ci --omit=dev
 
 # ---- Build Stage ----
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json .npmrc ./
 RUN npm ci
 
 COPY . .
@@ -21,7 +21,7 @@ COPY . .
 RUN npm run build --if-present
 
 # ---- Runtime Stage ----
-FROM node:20-alpine
+FROM node:22-alpine
 
 RUN apk add --no-cache tini && \
     addgroup -S appgroup && \

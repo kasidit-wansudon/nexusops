@@ -198,3 +198,24 @@ func TestStatusAndLogs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "error shop-1 | no database")
 }
+
+// The example in the documentation and the example projects have to be valid too.
+func TestDocumentedFilesAreValid(t *testing.T) {
+	doc, err := os.ReadFile("../../docs/pipeline-spec.md")
+	require.NoError(t, err)
+	_, rest, ok := strings.Cut(string(doc), "```yaml\n")
+	require.True(t, ok)
+	example, _, _ := strings.Cut(rest, "```")
+	files := map[string]string{"docs/pipeline-spec.md": example}
+	for _, name := range []string{"go-app", "node-app"} {
+		data, err := os.ReadFile("../../examples/" + name + "/nexusops.yaml")
+		require.NoError(t, err)
+		files[name] = string(data)
+	}
+	for name, content := range files {
+		inDirectory(t, t.TempDir())
+		require.NoError(t, os.WriteFile(projectFile, []byte(content), 0o644))
+		_, err := run("", "validate")
+		assert.NoError(t, err, name)
+	}
+}

@@ -1,7 +1,10 @@
+# NexusOps itself runs in "nexusops", the services it deploys in "nexusops-apps".
 apiVersion: v1
 kind: Namespace
 metadata:
   name: nexusops
-  labels:
-    app.kubernetes.io/name: nexusops
-    app.kubernetes.io/managed-by: nexusctl
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nexusops-apps

@@ -406,7 +406,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func writeResult(w http.ResponseWriter, event string) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
+	_ = json.NewEncoder(w).Encode(map[string]string{
 		"status": "ok",
 		"event":  event,
 	})
@@ -424,7 +424,7 @@ func GetCommitDiff(repoPath, commitHash string) (string, error) {
 
 	// Sanitize the commit hash: only allow hex characters
 	for _, c := range commitHash {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
 			return "", fmt.Errorf("%w: contains invalid characters", ErrInvalidCommitHash)
 		}
 	}

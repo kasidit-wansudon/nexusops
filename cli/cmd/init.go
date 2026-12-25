@@ -20,11 +20,11 @@ pipeline:
     - name: test
       steps:
         - name: vet
-          image: golang:1.22
+          image: golang:1.26
           commands:
             - go vet ./...
         - name: unit-tests
-          image: golang:1.22
+          image: golang:1.26
           commands:
             - go test ./...
           cache:

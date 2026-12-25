@@ -1,154 +1,48 @@
-# Deployment Strategies
+# Deployment strategies
 
-NexusOps supports three deployment strategies, each suited to different reliability and availability requirements.
+Set with `deploy.strategy` or `nexusctl deploy --strategy`. For all of them:
 
-## Rolling Update
+- A new container only gets traffic once it is healthy.
+- If a container does not become healthy, the new ones are removed, the old version serves all of
+  the traffic in its full size, and the deployment is marked as failed with the reason.
+- The first version of an environment simply starts.
 
-The default strategy. Gradually replaces old instances with new ones.
+## rolling (default)
 
-```yaml
-deploy:
-  strategy: rolling
-  replicas: 4
-```
+One by one: start a new container, wait until it is healthy, add it to the route, remove an old one.
+Needs room for one more container. For a while both versions answer.
 
-### How it works
+If a later container fails, the old ones that are already gone are started again. Those get the
+variables of this moment.
 
-1. New container is started alongside existing containers
-2. Health check verifies the new container is healthy
-3. Traffic is shifted to include the new container
-4. One old container is removed
-5. Repeat until all containers are replaced
+## blue-green
 
-### Characteristics
+Starts all new containers beside the old ones, switches all traffic at once when every one of them
+is healthy, and removes the old ones five seconds later. Needs room for both versions, but a
+visitor never sees them mixed.
 
-- **Zero downtime** — old containers serve traffic until new ones are ready
-- **Gradual rollout** — issues are caught early before full deployment
-- **Resource overhead** — temporarily runs N+1 containers during deployment
-- **Rollback** — automatic rollback if health checks fail
+## canary
 
-### Best for
+Sends 10% of the traffic to the new version, then 40%, 70% and 100%, `NEXUS_CANARY_INTERVAL`
+(30 seconds) apart. The number of new containers grows with the share. Before every step the new
+containers must still be healthy; if not, all traffic goes back.
 
-- Stateless services
-- APIs and web servers
-- Services where brief mixed-version traffic is acceptable
+The decision rests on the health check alone, not on error rates or response times. Canary needs
+the NexusOps proxy, which splits the traffic.
 
-## Blue-Green
+## Kubernetes
 
-Maintains two identical environments, switching traffic atomically.
+Only `rolling`: Kubernetes replaces the pods itself, with `maxUnavailable: 0` and `maxSurge: 1`.
+When the new pods do not become ready in time, NexusOps applies the previous version again.
 
-```yaml
-deploy:
-  strategy: blue-green
-  replicas: 2
-```
-
-### How it works
-
-1. **Blue** environment is currently serving traffic
-2. **Green** environment is deployed with the new version
-3. Health checks verify the green environment
-4. Proxy switches all traffic from blue to green atomically
-5. Blue environment is kept as rollback target
-6. Blue environment is torn down after confirmation period
-
-### Characteristics
-
-- **Zero downtime** — atomic traffic switch
-- **Instant rollback** — switch back to blue environment
-- **Double resources** — both environments run simultaneously during deployment
-- **No mixed versions** — all traffic goes to one version
-
-### Best for
-
-- Critical production services
-- Database migrations that need instant rollback
-- Services where version consistency is important
-
-## Canary
-
-Routes a small percentage of traffic to the new version before full rollout.
-
-```yaml
-deploy:
-  strategy: canary
-  replicas: 4
-```
-
-### How it works
-
-1. Deploy one canary instance with the new version
-2. Route 10% of traffic to the canary
-3. Monitor error rates and latency for the canary
-4. If healthy, gradually increase traffic (25%, 50%, 75%, 100%)
-5. If unhealthy, automatically route all traffic back to stable version
-
-### Characteristics
-
-- **Risk mitigation** — issues affect only a fraction of traffic
-- **Data-driven** — promotion based on real traffic metrics
-- **Slower rollout** — full deployment takes longer
-- **Automatic rollback** — reverts on anomaly detection
-
-### Best for
-
-- High-traffic services where full deployment risk is unacceptable
-- A/B testing new features
-- Services with strict SLA requirements
-
-## Health Checks
-
-All strategies rely on health checks to determine deployment success:
-
-```yaml
-deploy:
-  health_check:
-    path: /health        # HTTP endpoint to check
-    interval: 30s        # Time between checks
-    timeout: 10s         # Maximum response time
-    retries: 3           # Failures before marking unhealthy
-```
-
-### Health Check Types
-
-| Type | Description | Configuration |
-|------|-------------|---------------|
-| HTTP | GET request to endpoint, expects 2xx | `path`, `interval`, `timeout` |
-| TCP | TCP connection attempt | `port`, `interval`, `timeout` |
-| Command | Execute command in container | `command`, `interval`, `timeout` |
-
-### Automatic Rollback
-
-When health checks fail during deployment:
-
-1. Deployment is marked as failed
-2. New containers are stopped
-3. Previous version is restored
-4. Notification is sent to configured channels
-5. Event is logged in the activity feed
-
-## Choosing a Strategy
-
-| Requirement | Rolling | Blue-Green | Canary |
-|-------------|---------|------------|--------|
-| Zero downtime | Yes | Yes | Yes |
-| Instant rollback | Partial | Yes | Yes |
-| Resource efficiency | High | Low | Medium |
-| Risk mitigation | Medium | High | Highest |
-| Deployment speed | Fast | Medium | Slow |
-| Version consistency | No | Yes | No |
-
-## CLI Usage
+## Going back
 
 ```bash
-# Deploy with specific strategy
-nexusctl deploy --strategy rolling
-nexusctl deploy --strategy blue-green
-nexusctl deploy --strategy canary
-
-# Monitor deployment
-nexusctl status --watch
-
-# Manual rollback
-nexusctl rollback --version v1.2.3
+nexusctl rollback              # to the last version that worked
+nexusctl rollback --to v3      # to a certain one
 ```
+
+A rollback is a deployment of the old image with the old settings, under a new version number and
+with today's variables. The old image must still be on the Docker host or in its registry. It is
+never started by itself for a version that was healthy at first and fails later: that raises an
+alert.

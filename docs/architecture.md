@@ -1,129 +1,55 @@
 # Architecture
 
-NexusOps is composed of four main services, each with distinct responsibilities.
+| Program | Does | Talks to |
+|---|---|---|
+| API server (`cmd/api`) | everything that decides something | Docker or Kubernetes, runner, proxy |
+| Runner (`cmd/runner`) | executes pipelines; optional, the API server can do it itself | Docker |
+| Proxy (`cmd/proxy`) | routes, weights, certificates | the deployed containers |
+| nexusctl (`cmd/cli`) | command line | API server |
+| Dashboard (`frontend`) | browser | API server |
 
-## Service Overview
+## API server
 
-### API Server (`cmd/api`)
+`internal/api` checks who asks and what they may do, and hands over to `internal/platform`. That
+package holds the state in memory and writes it to `state.json` after every change, by replacing
+the file. Rollouts and pipeline runs are goroutines; there is at most one rollout per environment.
 
-The central service handling all business logic, authentication, and data management.
+A restart does not touch deployed services. Runs and rollouts that were interrupted are marked as
+failed; when the server is stopped in an orderly way, a rollout first restores the old version.
+Afterwards the server finds its containers again by the IDs it has written down.
 
-**Responsibilities:**
-- REST API for project, pipeline, deployment, and team management
-- OAuth authentication (GitHub, GitLab) and API key validation
-- WebSocket hub for real-time updates (build logs, deploy status, metrics)
-- Webhook receiver for GitHub/GitLab push and PR events
-- Environment variable encryption and management
-- RBAC enforcement
+Every ten seconds it probes all containers, reads their CPU and memory use, evaluates the alerts
+(30 seconds of trouble raise one), removes expired previews and sends all routes to the proxy, which
+does not store them.
 
-**Key packages:**
-- `internal/auth/` — OAuth providers, API key manager, session store
-- `internal/project/` — Project config parsing, env var encryption, webhook handling
-- `internal/pipeline/` — Pipeline YAML parser, artifact storage, build cache
-- `internal/deploy/` — Docker/Kubernetes deployers, strategy engine, rollback manager
-- `internal/monitor/` — Metrics collector, health checker, alert engine, log aggregator
-- `internal/team/` — Member management, RBAC, activity feed
+Changes are announced over a WebSocket. A message only says which project has changed; the
+dashboard then loads the data, so every permission check happens in one place.
 
-### Runner Agent (`cmd/runner`)
+## Pipeline run
 
-A worker service that executes CI/CD pipeline steps in isolated Docker containers.
+1. Create a volume and clone the repository into it, in a container of `alpine/git`.
+2. Read `nexusops.yaml` from it, check it and the trigger.
+3. Run the steps. Their output goes to memory and, at the end, to a file.
+4. Stream the build context out of the volume into a Docker build.
+5. Remove containers, networks and the volume.
 
-**Responsibilities:**
-- Accepts jobs from the API server via HTTP
-- Parses pipeline YAML and validates step dependencies
-- Executes steps in Docker containers with volume mounts and caching
-- Streams build logs back to the API server in real-time
-- Manages build artifacts with SHA256 checksums
-- Handles concurrent job execution with configurable limits
-
-**Architecture:**
-```
-Job Queue → Worker Pool (5 workers) → Docker API
-                                          ↓
-                                    Container Exec
-                                          ↓
-                                    Log Streaming → API Server
-```
-
-### Reverse Proxy (`cmd/proxy`)
-
-An intelligent reverse proxy handling TLS termination, routing, and traffic management.
-
-**Responsibilities:**
-- Dynamic subdomain-to-container routing for preview environments
-- Automatic TLS certificate management via Let's Encrypt (ACME)
-- Load balancing with multiple algorithms (round-robin, weighted, least-connections)
-- Token bucket rate limiting with per-IP tracking
-- Admin API for route management
-
-**Request flow:**
-```
-Client → TLS Termination → Rate Limiter → Router → Load Balancer → Backend
-```
-
-### CLI (`cmd/cli`)
-
-The command-line interface for interacting with NexusOps.
-
-**Commands:**
-- `nexusctl init` — Initialize project with template
-- `nexusctl deploy` — Trigger deployment
-- `nexusctl logs` — View/stream logs
-- `nexusctl env` — Manage environment variables
-- `nexusctl status` — Check deployment status
-- `nexusctl rollback` — Rollback deployment
-- `nexusctl project` — Project CRUD operations
-- `nexusctl pipeline` — Pipeline management
-
-## Data Flow
-
-### Deployment Flow
-
-```
-1. User runs `nexusctl deploy` or pushes to GitHub
-2. API server receives request / webhook
-3. Pipeline YAML is parsed and validated
-4. Jobs are submitted to the Runner agent
-5. Runner executes steps in Docker containers
-6. Build artifacts are stored with checksums
-7. Deployment strategy is executed (rolling/blue-green/canary)
-8. Health checks verify the new deployment
-9. Proxy routes are updated for the new containers
-10. Notifications are sent (Slack/Discord/email)
-11. Activity is logged in the audit feed
-```
-
-### Authentication Flow
-
-```
-1. User authenticates via GitHub/GitLab OAuth
-2. Session is created with secure token
-3. Subsequent requests include session cookie or API key
-4. RBAC middleware checks permissions for each endpoint
-5. API keys use "nxo_" prefix for easy identification
-```
-
-## Technology Choices
-
-| Component | Choice | Rationale |
-|-----------|--------|-----------|
-| Language | Go | Performance, concurrency, strong typing, single binary deployment |
-| Web Framework | Gin | Fast HTTP router, middleware support, production-proven |
-| CLI Framework | Cobra | Industry standard for Go CLIs, auto-completion support |
-| Frontend | Next.js 14 | App Router, SSR, TypeScript support, React ecosystem |
-| Database | PostgreSQL | ACID compliance, JSON support, mature ecosystem |
-| Cache | Redis | Pub/sub for real-time events, fast key-value cache |
-| Container | Docker API | Direct API integration for container lifecycle management |
-| Orchestration | Kubernetes client-go | Official Go client for K8s API |
-| Metrics | Prometheus | Pull-based monitoring, widely adopted, rich ecosystem |
-| TLS | ACME (Let's Encrypt) | Free, automated certificate management |
+The API server follows a separate runner by asking for news every second. A runner that does not
+answer for a minute counts as lost.
 
 ## Security
 
-- **Encryption at rest**: Environment variables encrypted with AES-256-GCM
-- **Password hashing**: bcrypt with cost factor 12
-- **Webhook validation**: HMAC-SHA256 signature verification
-- **API keys**: Cryptographically random with identifiable prefix
-- **Sessions**: Secure, HTTP-only cookies with configurable TTL
-- **RBAC**: Four-tier role system (admin, deployer, developer, viewer)
-- **TLS**: Automatic certificate provisioning and renewal
+- Whoever can use the Docker socket is root on the machine. API server and runner have it; keep
+  them away from other people. The runner and the admin address of the proxy only accept requests
+  with their token and refuse to start without one.
+- Every address of the API but health, metrics, sign-in and webhooks needs a session or an API key.
+  A project somebody may not see looks like one that does not exist.
+- Variables are encrypted with AES-256-GCM, API keys are stored as HMAC-SHA256, sessions only live
+  in memory. The key lies next to the state file unless `NEXUS_SECRET_KEY` is set. Containers get
+  the variables in clear, as always with Docker.
+- Webhooks need a valid signature (GitHub) or token (GitLab). An empty secret refuses all.
+- Sign-in uses a state value tied to the browser, and the account number of the provider, so that a
+  login name that changes hands gives nobody access.
+- The session token of the dashboard is kept in the local storage of the browser.
+- `/metrics` is open and names projects. Do not publish it if that matters.
+- The proxy drops the forwarding headers a visitor sends and only makes certificates for names that
+  lead to a service.

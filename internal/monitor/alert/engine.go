@@ -423,15 +423,15 @@ func (e *Engine) GetRule(id string) *Rule {
 
 func formatAlertText(a *Alert) string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Alert ID: %s\n", a.ID))
-	sb.WriteString(fmt.Sprintf("Rule: %s\n", a.RuleID))
-	sb.WriteString(fmt.Sprintf("Status: %s\n", a.Status))
-	sb.WriteString(fmt.Sprintf("Started: %s\n", a.StartsAt.Format(time.RFC3339)))
+	fmt.Fprintf(&sb, "Alert ID: %s\n", a.ID)
+	fmt.Fprintf(&sb, "Rule: %s\n", a.RuleID)
+	fmt.Fprintf(&sb, "Status: %s\n", a.Status)
+	fmt.Fprintf(&sb, "Started: %s\n", a.StartsAt.Format(time.RFC3339))
 	if !a.EndsAt.IsZero() {
-		sb.WriteString(fmt.Sprintf("Ended: %s\n", a.EndsAt.Format(time.RFC3339)))
+		fmt.Fprintf(&sb, "Ended: %s\n", a.EndsAt.Format(time.RFC3339))
 	}
 	for k, v := range a.Annotations {
-		sb.WriteString(fmt.Sprintf("%s: %s\n", k, v))
+		fmt.Fprintf(&sb, "%s: %s\n", k, v)
 	}
 	return sb.String()
 }

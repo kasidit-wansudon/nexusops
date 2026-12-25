@@ -362,9 +362,10 @@ func WildcardMatch(pattern, host string) bool {
 
 	for i := 1; i <= pLen; i++ {
 		for j := 1; j <= hLen; j++ {
-			if pattern[i-1] == '*' {
+			switch pattern[i-1] {
+			case '*':
 				dp[i][j] = dp[i-1][j] || dp[i][j-1]
-			} else if pattern[i-1] == host[j-1] || pattern[i-1] == '?' {
+			case '?', host[j-1]:
 				dp[i][j] = dp[i-1][j-1]
 			}
 		}

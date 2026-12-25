@@ -1,14 +1,10 @@
-.PHONY: all build test clean run-api run-runner run-proxy lint fmt docker-build docker-up docker-down help
+.PHONY: all build build-api build-runner build-proxy build-cli test test-coverage lint fmt vet vuln clean \
+	run-api run-runner run-proxy frontend-install frontend-dev frontend-build frontend-lint frontend-test \
+	docker-build docker-up docker-down docker-logs help
 
-# Variables
 BINARY_DIR := bin
-GO := go
-GOFLAGS := -trimpath -ldflags="-s -w"
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
-LDFLAGS := -ldflags="-s -w -X main.version=$(VERSION)"
-
-# Docker
-DOCKER_COMPOSE := docker compose
+GOBUILD := go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)"
 DOCKER_REGISTRY := ghcr.io/kasidit-wansudon/nexusops
 
 all: build ## Build all binaries
@@ -16,131 +12,76 @@ all: build ## Build all binaries
 build: build-api build-runner build-proxy build-cli ## Build all binaries
 
 build-api: ## Build the API server
-	@echo "Building API server..."
-	@mkdir -p $(BINARY_DIR)
-	$(GO) build $(GOFLAGS) $(LDFLAGS) -o $(BINARY_DIR)/nexusops-api ./cmd/api
+	$(GOBUILD) -o $(BINARY_DIR)/nexusops-api ./cmd/api
 
 build-runner: ## Build the pipeline runner
-	@echo "Building pipeline runner..."
-	@mkdir -p $(BINARY_DIR)
-	$(GO) build $(GOFLAGS) $(LDFLAGS) -o $(BINARY_DIR)/nexusops-runner ./cmd/runner
+	$(GOBUILD) -o $(BINARY_DIR)/nexusops-runner ./cmd/runner
 
 build-proxy: ## Build the reverse proxy
-	@echo "Building reverse proxy..."
-	@mkdir -p $(BINARY_DIR)
-	$(GO) build $(GOFLAGS) $(LDFLAGS) -o $(BINARY_DIR)/nexusops-proxy ./cmd/proxy
+	$(GOBUILD) -o $(BINARY_DIR)/nexusops-proxy ./cmd/proxy
 
-build-cli: ## Build the CLI tool
-	@echo "Building nexusctl CLI..."
-	@mkdir -p $(BINARY_DIR)
-	$(GO) build $(GOFLAGS) $(LDFLAGS) -o $(BINARY_DIR)/nexusctl ./cmd/cli
+build-cli: ## Build nexusctl
+	$(GOBUILD) -o $(BINARY_DIR)/nexusctl ./cmd/cli
 
-test: ## Run all tests
-	@echo "Running tests..."
-	$(GO) test -v -race -coverprofile=coverage.out ./...
+test: ## Run the Go tests (no Docker needed)
+	go test -race ./...
 
-test-short: ## Run short tests only
-	$(GO) test -short -race ./...
+test-coverage: ## Write coverage.html
+	go test -race -coverprofile=coverage.out ./...
+	go tool cover -html=coverage.out -o coverage.html
 
-test-coverage: test ## Generate coverage report
-	$(GO) tool cover -html=coverage.out -o coverage.html
-	@echo "Coverage report: coverage.html"
-
-lint: ## Run linter
-	@echo "Running linter..."
+lint: ## Run golangci-lint 2.x
 	golangci-lint run ./...
 
-fmt: ## Format code
-	$(GO) fmt ./...
-	goimports -w .
+fmt: ## Format the Go code
+	gofmt -w cmd cli internal
 
 vet: ## Run go vet
-	$(GO) vet ./...
+	go vet ./...
 
-clean: ## Clean build artifacts
-	@echo "Cleaning..."
-	@rm -rf $(BINARY_DIR) coverage.out coverage.html
-	@rm -rf /tmp/nexusops
+vuln: ## Look for known vulnerabilities
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-run-api: build-api ## Run the API server
-	@echo "Starting API server..."
+clean: ## Remove what was built
+	rm -rf $(BINARY_DIR) coverage.out coverage.html
+
+run-api: build-api ## Run the API server on :8080, data in ./data
 	./$(BINARY_DIR)/nexusops-api
 
-run-runner: build-runner ## Run the pipeline runner
-	@echo "Starting pipeline runner..."
+run-runner: build-runner ## Run the pipeline runner on :8081 (needs RUNNER_TOKEN)
 	./$(BINARY_DIR)/nexusops-runner
 
-run-proxy: build-proxy ## Run the reverse proxy
-	@echo "Starting reverse proxy..."
+run-proxy: build-proxy ## Run the proxy (needs PROXY_TOKEN)
 	./$(BINARY_DIR)/nexusops-proxy
 
-# Docker targets
-docker-build: ## Build Docker images
-	@echo "Building Docker images..."
-	docker build -f deploy/docker/Dockerfile.api -t $(DOCKER_REGISTRY)/api:$(VERSION) .
-	docker build -f deploy/docker/Dockerfile.runner -t $(DOCKER_REGISTRY)/runner:$(VERSION) .
-	docker build -f deploy/docker/Dockerfile.proxy -t $(DOCKER_REGISTRY)/proxy:$(VERSION) .
+frontend-install: ## Install the packages of the dashboard
+	cd frontend && npm ci
 
-docker-up: ## Start all services with Docker Compose
-	$(DOCKER_COMPOSE) up -d
-
-docker-down: ## Stop all Docker Compose services
-	$(DOCKER_COMPOSE) down
-
-docker-logs: ## View Docker Compose logs
-	$(DOCKER_COMPOSE) logs -f
-
-# Frontend targets
-frontend-install: ## Install frontend dependencies
-	cd frontend && npm install
-
-frontend-dev: ## Run frontend in development mode
+frontend-dev: ## Run the dashboard on :3000
 	cd frontend && npm run dev
 
-frontend-build: ## Build frontend for production
+frontend-build: ## Build the dashboard
 	cd frontend && npm run build
 
-frontend-lint: ## Lint frontend code
-	cd frontend && npm run lint
+frontend-lint: ## Check the dashboard
+	cd frontend && npm run lint && npm run type-check
 
-# Development
-dev: ## Run all services for development
-	@echo "Starting development environment..."
-	$(DOCKER_COMPOSE) -f docker-compose.yml up -d postgres redis
-	@sleep 2
-	@echo "Starting API server..."
-	$(GO) run ./cmd/api &
-	@echo "Starting pipeline runner..."
-	$(GO) run ./cmd/runner &
-	@echo "Starting frontend..."
-	cd frontend && npm run dev &
-	@echo "Development environment ready!"
-	@echo "  API:      http://localhost:8080"
-	@echo "  Frontend: http://localhost:3000"
-	@echo "  Runner:   http://localhost:8081"
+frontend-test: ## Test the dashboard
+	cd frontend && npm test
 
-# Database
-migrate-up: ## Run database migrations
-	$(GO) run ./cmd/migrate up
+docker-build: ## Build all images
+	for c in api runner proxy frontend; do \
+		docker build -f deploy/docker/Dockerfile.$$c --build-arg VERSION=$(VERSION) -t $(DOCKER_REGISTRY)/$$c:$(VERSION) . || exit 1; \
+	done
 
-migrate-down: ## Rollback database migrations
-	$(GO) run ./cmd/migrate down
+docker-up: ## Start NexusOps with Docker Compose
+	docker compose up -d --build
 
-# Release
-release: test lint build ## Create a release build
-	@echo "Release build complete: $(VERSION)"
+docker-down: ## Stop NexusOps; deployed services go on running
+	docker compose down
 
-# Generate
-generate: ## Run go generate
-	$(GO) generate ./...
-
-proto: ## Generate protobuf code
-	protoc --go_out=. --go-grpc_out=. proto/*.proto
+docker-logs: ## Show the output of NexusOps
+	docker compose logs -f
 
 help: ## Show this help
-	@echo "NexusOps — Self-hosted Developer Platform"
-	@echo ""
-	@echo "Usage: make [target]"
-	@echo ""
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | \
-		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'

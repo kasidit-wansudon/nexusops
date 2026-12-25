@@ -2,7 +2,7 @@ const express = require("express");
 const helmet = require("helmet");
 const morgan = require("morgan");
 const cors = require("cors");
-const { v4: uuidv4 } = require("uuid");
+const { randomUUID } = require("node:crypto");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -72,7 +72,7 @@ app.post("/api/users", (req, res) => {
   }
 
   const user = {
-    id: uuidv4(),
+    id: randomUUID(),
     name,
     email,
     created_at: new Date().toISOString(),
