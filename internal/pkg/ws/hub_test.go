@@ -17,9 +17,6 @@ func TestNewHub(t *testing.T) {
 	if h.rooms == nil {
 		t.Fatal("rooms map is nil")
 	}
-	if h.register == nil {
-		t.Fatal("register channel is nil")
-	}
 	if h.unregister == nil {
 		t.Fatal("unregister channel is nil")
 	}
@@ -44,8 +41,7 @@ func TestHubJoinAndLeaveRoom(t *testing.T) {
 		userID: "test-user",
 	}
 
-	// Register client via the hub's channel.
-	h.register <- client
+	h.RegisterClient(client)
 	time.Sleep(10 * time.Millisecond)
 
 	if h.ClientCount() != 1 {
@@ -102,8 +98,8 @@ func TestHubMultipleClientsInRoom(t *testing.T) {
 		userID: "user-2",
 	}
 
-	h.register <- client1
-	h.register <- client2
+	h.RegisterClient(client1)
+	h.RegisterClient(client2)
 	time.Sleep(10 * time.Millisecond)
 
 	if h.ClientCount() != 2 {
@@ -142,7 +138,7 @@ func TestBroadcastToRoom(t *testing.T) {
 		userID: "broadcast-user",
 	}
 
-	h.register <- client
+	h.RegisterClient(client)
 	time.Sleep(10 * time.Millisecond)
 
 	h.JoinRoom(client, "updates")
@@ -240,4 +236,26 @@ func TestMessageTypes(t *testing.T) {
 		}
 		seen[mt] = true
 	}
+}
+
+// A client that does not read is dropped. When it asks for a room again before its
+// connection is really closed, the next message must not go to its closed channel.
+func TestDroppedClientCannotJoinAgain(t *testing.T) {
+	h := NewHub()
+	go h.Run()
+	client := &Client{hub: h, send: make(chan []byte, 1), rooms: map[string]bool{}, userID: "slow"}
+	h.RegisterClient(client)
+	h.JoinRoom(client, "all")
+	h.BroadcastToRoom("all", []byte("1"))
+	h.BroadcastToRoom("all", []byte("2"))
+	for deadline := time.Now().Add(2 * time.Second); h.ClientCount() > 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the client was not dropped")
+		}
+	}
+	h.JoinRoom(client, "all")
+	if h.RoomSize("all") != 0 {
+		t.Error("a dropped client is in the room again")
+	}
+	h.BroadcastToRoom("all", []byte("3"))
 }

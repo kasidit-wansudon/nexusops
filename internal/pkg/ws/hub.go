@@ -183,7 +183,6 @@ func (c *Client) WritePump() {
 type Hub struct {
 	clients    map[*Client]bool
 	rooms      map[string]map[*Client]bool
-	register   chan *Client
 	unregister chan *Client
 	broadcast  chan *Message
 	mu         sync.RWMutex
@@ -197,7 +196,6 @@ func NewHub() *Hub {
 	return &Hub{
 		clients:    make(map[*Client]bool),
 		rooms:      make(map[string]map[*Client]bool),
-		register:   make(chan *Client),
 		unregister: make(chan *Client),
 		broadcast:  make(chan *Message, 256),
 	}
@@ -207,12 +205,6 @@ func NewHub() *Hub {
 func (h *Hub) Run() {
 	for {
 		select {
-		case client := <-h.register:
-			h.mu.Lock()
-			h.clients[client] = true
-			h.mu.Unlock()
-			log.Printf("ws: client registered (user=%s, total=%d)", client.userID, h.ClientCount())
-
 		case client := <-h.unregister:
 			h.mu.Lock()
 			if _, ok := h.clients[client]; ok {
@@ -256,9 +248,12 @@ func (h *Hub) Run() {
 	}
 }
 
-// RegisterClient adds a client to the hub.
+// RegisterClient adds a client to the hub. It can join rooms from then on.
 func (h *Hub) RegisterClient(client *Client) {
-	h.register <- client
+	h.mu.Lock()
+	h.clients[client] = true
+	h.mu.Unlock()
+	log.Printf("ws: client registered (user=%s, total=%d)", client.userID, h.ClientCount())
 }
 
 // UnregisterClient removes a client from the hub.
@@ -292,10 +287,14 @@ func (h *Hub) BroadcastMessage(msg *Message) {
 	h.broadcast <- msg
 }
 
-// JoinRoom adds a client to a named room.
+// JoinRoom adds a client to a named room. A client that has been dropped, for
+// example because it does not read, stays out: its channel is closed.
 func (h *Hub) JoinRoom(client *Client, room string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.clients[client] {
+		return
+	}
 
 	if _, ok := h.rooms[room]; !ok {
 		h.rooms[room] = make(map[*Client]bool)
