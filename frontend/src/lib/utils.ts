@@ -5,20 +5,16 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-export function formatDate(date: string | Date): string {
+export function formatDate(date: string | Date | null | undefined, now = new Date()): string {
+  if (!date) return "never";
   const d = new Date(date);
-  const now = new Date();
-  const diffMs = now.getTime() - d.getTime();
-  const diffSec = Math.floor(diffMs / 1000);
-  const diffMin = Math.floor(diffSec / 60);
-  const diffHour = Math.floor(diffMin / 60);
-  const diffDay = Math.floor(diffHour / 24);
-
-  if (diffSec < 60) return "just now";
-  if (diffMin < 60) return `${diffMin}m ago`;
-  if (diffHour < 24) return `${diffHour}h ago`;
-  if (diffDay < 7) return `${diffDay}d ago`;
-
+  // Go writes a time that was never set as the year 1.
+  if (d.getFullYear() < 1971) return "never";
+  const minutes = Math.floor((now.getTime() - d.getTime()) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60 * 24) return `${Math.floor(minutes / 60)}h ago`;
+  if (minutes < 60 * 24 * 7) return `${Math.floor(minutes / 60 / 24)}d ago`;
   return d.toLocaleDateString("en-US", {
     month: "short",
     day: "numeric",
@@ -27,68 +23,42 @@ export function formatDate(date: string | Date): string {
 }
 
 export function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const min = Math.floor(seconds / 60);
-  const sec = seconds % 60;
-  if (min < 60) return `${min}m ${sec}s`;
-  const hour = Math.floor(min / 60);
-  const remainMin = min % 60;
-  return `${hour}h ${remainMin}m`;
+  if (seconds < 10) return `${seconds.toFixed(1)}s`;
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes}m ${total % 60}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+export function between(from: string | null, to: string | null, now = new Date()): string {
+  if (!from) return "";
+  const end = to ? new Date(to) : now;
+  return formatDuration(Math.max(0, (end.getTime() - new Date(from).getTime()) / 1000));
 }
 
 export function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 B";
-  const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unit = -1;
+  do {
+    value /= 1024;
+    unit++;
+  } while (value >= 1024 && unit < units.length - 1);
+  return `${value.toFixed(1)} ${units[unit]}`;
 }
 
-export type StatusType =
-  | "success"
-  | "running"
-  | "pending"
-  | "failed"
-  | "cancelled"
-  | "warning"
-  | "healthy"
-  | "degraded"
-  | "down";
-
-export function statusColor(status: StatusType): string {
-  const colors: Record<StatusType, string> = {
-    success: "text-nexus-green-400 bg-nexus-green-400/10 border-nexus-green-400/20",
-    running: "text-nexus-blue-400 bg-nexus-blue-400/10 border-nexus-blue-400/20",
-    pending: "text-yellow-400 bg-yellow-400/10 border-yellow-400/20",
-    failed: "text-nexus-red-400 bg-nexus-red-400/10 border-nexus-red-400/20",
-    cancelled: "text-nexus-gray-400 bg-nexus-gray-400/10 border-nexus-gray-400/20",
-    warning: "text-yellow-400 bg-yellow-400/10 border-yellow-400/20",
-    healthy: "text-nexus-green-400 bg-nexus-green-400/10 border-nexus-green-400/20",
-    degraded: "text-yellow-400 bg-yellow-400/10 border-yellow-400/20",
-    down: "text-nexus-red-400 bg-nexus-red-400/10 border-nexus-red-400/20",
-  };
-  return colors[status] || colors.pending;
+export function shortHash(hash: string): string {
+  return hash.slice(0, 7);
 }
 
-export function statusDot(status: StatusType): string {
-  const colors: Record<StatusType, string> = {
-    success: "bg-nexus-green-400",
-    running: "bg-nexus-blue-400 animate-pulse-dot",
-    pending: "bg-yellow-400",
-    failed: "bg-nexus-red-400",
-    cancelled: "bg-nexus-gray-400",
-    warning: "bg-yellow-400 animate-pulse-dot",
-    healthy: "bg-nexus-green-400",
-    degraded: "bg-yellow-400 animate-pulse-dot",
-    down: "bg-nexus-red-400 animate-pulse-dot",
-  };
-  return colors[status] || colors.pending;
+// Program output may contain color codes for a terminal.
+export function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
-export function truncateHash(hash: string, length = 7): string {
-  return hash.substring(0, length);
-}
-
-export function generateId(): string {
-  return Math.random().toString(36).substring(2, 9);
+// A repository can be an ssh address, which a browser cannot open.
+export function webAddress(repository: string): string | null {
+  return /^https?:\/\//.test(repository) ? repository.replace(/\.git$/, "") : null;
 }

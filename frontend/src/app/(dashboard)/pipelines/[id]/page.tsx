@@ -1,342 +1,192 @@
 "use client";
 
-import { useState } from "react";
+import { CheckCircle2, Circle, Download, Loader2, MinusCircle, XCircle } from "lucide-react";
 import Link from "next/link";
-import {
-  ArrowLeft,
-  GitBranch,
-  GitCommit,
-  Clock,
-  User,
-  RotateCcw,
-  XCircle,
-  Copy,
-  Check,
-} from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { useRouter } from "next/navigation";
+import { use, useEffect, useState } from "react";
+import { Output } from "@/components/output";
+import { Empty, ErrorNote, Loaded, PageHeader, Row, Section, StatusBadge } from "@/components/shared";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { StageViewer, type PipelineStage } from "@/components/pipeline/stage-viewer";
-import { BuildLog, type LogLine } from "@/components/pipeline/build-log";
-import { formatDate, formatDuration, truncateHash } from "@/lib/utils";
-import type { Status } from "@/lib/types";
+import { useAction, useData, useSession } from "@/lib/session";
+import type { Artifact, Run, RunLine, RunStatus } from "@/lib/types";
+import { between, cn, formatBytes, formatDate, formatDuration, shortHash } from "@/lib/utils";
 
-function getStatusBadgeVariant(status: Status) {
+function StepIcon({ status }: { status: RunStatus }) {
   switch (status) {
     case "success":
-      return "success" as const;
+      return <CheckCircle2 size={16} className="text-nexus-green-400" />;
     case "running":
-      return "info" as const;
+      return <Loader2 size={16} className="animate-spin text-nexus-blue-400" />;
     case "failed":
-      return "error" as const;
-    case "pending":
-      return "warning" as const;
+      return <XCircle size={16} className="text-nexus-red-400" />;
+    case "skipped":
+    case "cancelled":
+      return <MinusCircle size={16} className="text-muted-foreground" />;
     default:
-      return "secondary" as const;
+      return <Circle size={16} className="text-muted-foreground" />;
   }
 }
 
-const pipeline = {
-  id: "pipe-1",
-  projectId: "proj-1",
-  projectName: "nexus-api",
-  status: "success" as Status,
-  branch: "main",
-  commit: "a1b2c3d4e5f6a7b8c9d0e1f2",
-  commitMessage: "fix: resolve race condition in connection pool",
-  triggeredBy: "John Doe",
-  duration: 245,
-  startedAt: new Date(Date.now() - 1000 * 60 * 20).toISOString(),
-  finishedAt: new Date(Date.now() - 1000 * 60 * 16).toISOString(),
-  createdAt: new Date(Date.now() - 1000 * 60 * 20).toISOString(),
-};
+export default function RunPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = use(params);
+  const { client } = useSession();
+  const router = useRouter();
+  const action = useAction();
+  const path = `/pipelines/${encodeURIComponent(id)}`;
+  const run = useData<Run>(path);
+  const artifacts = useData<Artifact[]>(`${path}/artifacts`);
+  const [step, setStep] = useState("");
+  const [lines, setLines] = useState<RunLine[]>([]);
 
-const stages: PipelineStage[] = [
-  {
-    id: "stage-1",
-    name: "Source",
-    status: "success",
-    steps: [
-      {
-        id: "step-1-1",
-        name: "Checkout Code",
-        status: "success",
-        duration: 3,
-        startedAt: pipeline.startedAt,
-        finishedAt: new Date(
-          new Date(pipeline.startedAt).getTime() + 3000
-        ).toISOString(),
-      },
-      {
-        id: "step-1-2",
-        name: "Fetch Dependencies",
-        status: "success",
-        duration: 12,
-        startedAt: pipeline.startedAt,
-        finishedAt: new Date(
-          new Date(pipeline.startedAt).getTime() + 15000
-        ).toISOString(),
-      },
-    ],
-  },
-  {
-    id: "stage-2",
-    name: "Build",
-    status: "success",
-    steps: [
-      {
-        id: "step-2-1",
-        name: "Compile",
-        status: "success",
-        duration: 45,
-      },
-      {
-        id: "step-2-2",
-        name: "Lint",
-        status: "success",
-        duration: 8,
-      },
-      {
-        id: "step-2-3",
-        name: "Build Docker Image",
-        status: "success",
-        duration: 36,
-      },
-    ],
-  },
-  {
-    id: "stage-3",
-    name: "Test",
-    status: "success",
-    steps: [
-      {
-        id: "step-3-1",
-        name: "Unit Tests",
-        status: "success",
-        duration: 67,
-      },
-      {
-        id: "step-3-2",
-        name: "Integration Tests",
-        status: "success",
-        duration: 43,
-      },
-      {
-        id: "step-3-3",
-        name: "Coverage Report",
-        status: "success",
-        duration: 10,
-      },
-    ],
-  },
-  {
-    id: "stage-4",
-    name: "Security",
-    status: "success",
-    steps: [
-      {
-        id: "step-4-1",
-        name: "SAST Scan",
-        status: "success",
-        duration: 22,
-      },
-      {
-        id: "step-4-2",
-        name: "Dependency Check",
-        status: "success",
-        duration: 15,
-      },
-    ],
-  },
-  {
-    id: "stage-5",
-    name: "Deploy",
-    status: "success",
-    steps: [
-      {
-        id: "step-5-1",
-        name: "Push to Registry",
-        status: "success",
-        duration: 18,
-      },
-      {
-        id: "step-5-2",
-        name: "Deploy to Staging",
-        status: "success",
-        duration: 25,
-      },
-      {
-        id: "step-5-3",
-        name: "Health Check",
-        status: "success",
-        duration: 8,
-      },
-    ],
-  },
-];
+  useEffect(() => {
+    const abort = new AbortController();
+    let buffer: RunLine[] = [];
+    client
+      .stream(
+        `${path}/logs/stream`,
+        (event, data) => {
+          if (event === "end") return;
+          buffer = [...buffer, data as RunLine];
+          setLines(buffer);
+        },
+        abort.signal
+      )
+      .catch(() => {}); // the state of the run is loaded separately
+    return () => abort.abort();
+  }, [client, path]);
 
-const mockLogLines: LogLine[] = [
-  { lineNumber: 1, content: "\x1b[36m[info]\x1b[0m Starting build process...", timestamp: "12:04:15" },
-  { lineNumber: 2, content: "\x1b[36m[info]\x1b[0m Pulling base image: golang:1.22-alpine", timestamp: "12:04:16" },
-  { lineNumber: 3, content: "\x1b[36m[info]\x1b[0m Step 1/12: FROM golang:1.22-alpine AS builder", timestamp: "12:04:17" },
-  { lineNumber: 4, content: "\x1b[36m[info]\x1b[0m Step 2/12: WORKDIR /app", timestamp: "12:04:17" },
-  { lineNumber: 5, content: "\x1b[36m[info]\x1b[0m Step 3/12: COPY go.mod go.sum ./", timestamp: "12:04:18" },
-  { lineNumber: 6, content: "\x1b[36m[info]\x1b[0m Step 4/12: RUN go mod download", timestamp: "12:04:18" },
-  { lineNumber: 7, content: "  go: downloading github.com/gofiber/fiber/v2 v2.52.0", timestamp: "12:04:20" },
-  { lineNumber: 8, content: "  go: downloading github.com/jackc/pgx/v5 v5.5.3", timestamp: "12:04:21" },
-  { lineNumber: 9, content: "  go: downloading github.com/redis/go-redis/v9 v9.4.0", timestamp: "12:04:22" },
-  { lineNumber: 10, content: "  go: downloading go.uber.org/zap v1.26.0", timestamp: "12:04:23" },
-  { lineNumber: 11, content: "\x1b[36m[info]\x1b[0m Step 5/12: COPY . .", timestamp: "12:04:25" },
-  { lineNumber: 12, content: "\x1b[36m[info]\x1b[0m Step 6/12: RUN CGO_ENABLED=0 go build -o /app/server ./cmd/server", timestamp: "12:04:26" },
-  { lineNumber: 13, content: "  Building nexus-api server...", timestamp: "12:04:30" },
-  { lineNumber: 14, content: "\x1b[32m[success]\x1b[0m Binary compiled successfully (14.2 MB)", timestamp: "12:04:55" },
-  { lineNumber: 15, content: "\x1b[36m[info]\x1b[0m Step 7/12: FROM alpine:3.19", timestamp: "12:04:56" },
-  { lineNumber: 16, content: "\x1b[36m[info]\x1b[0m Step 8/12: RUN apk add --no-cache ca-certificates", timestamp: "12:04:57" },
-  { lineNumber: 17, content: "\x1b[36m[info]\x1b[0m Step 9/12: COPY --from=builder /app/server /server", timestamp: "12:04:58" },
-  { lineNumber: 18, content: "\x1b[36m[info]\x1b[0m Step 10/12: EXPOSE 8080", timestamp: "12:04:58" },
-  { lineNumber: 19, content: "\x1b[36m[info]\x1b[0m Step 11/12: HEALTHCHECK CMD wget -q --spider http://localhost:8080/health", timestamp: "12:04:59" },
-  { lineNumber: 20, content: "\x1b[36m[info]\x1b[0m Step 12/12: CMD [\"/server\"]", timestamp: "12:04:59" },
-  { lineNumber: 21, content: "\x1b[32m[success]\x1b[0m Docker image built: nexusops/nexus-api:a1b2c3d", timestamp: "12:05:00" },
-  { lineNumber: 22, content: "\x1b[32m[success]\x1b[0m Image size: 28.4 MB", timestamp: "12:05:00" },
-  { lineNumber: 23, content: "", timestamp: "" },
-  { lineNumber: 24, content: "\x1b[1m\x1b[36m=== Running Unit Tests ===\x1b[0m", timestamp: "12:05:01" },
-  { lineNumber: 25, content: "  ok   nexus-api/internal/auth       0.234s  coverage: 94.2%", timestamp: "12:05:10" },
-  { lineNumber: 26, content: "  ok   nexus-api/internal/database    0.567s  coverage: 88.7%", timestamp: "12:05:15" },
-  { lineNumber: 27, content: "  ok   nexus-api/internal/handler     0.892s  coverage: 91.3%", timestamp: "12:05:22" },
-  { lineNumber: 28, content: "  ok   nexus-api/internal/middleware  0.123s  coverage: 96.1%", timestamp: "12:05:25" },
-  { lineNumber: 29, content: "  ok   nexus-api/internal/service     1.245s  coverage: 87.4%", timestamp: "12:05:35" },
-  { lineNumber: 30, content: "\x1b[32m[success]\x1b[0m All 127 tests passed. Overall coverage: 91.5%", timestamp: "12:05:35" },
-  { lineNumber: 31, content: "", timestamp: "" },
-  { lineNumber: 32, content: "\x1b[1m\x1b[36m=== Security Scan ===\x1b[0m", timestamp: "12:05:36" },
-  { lineNumber: 33, content: "  Scanning for vulnerabilities...", timestamp: "12:05:40" },
-  { lineNumber: 34, content: "  \x1b[33m[warn]\x1b[0m Low severity: CVE-2024-1234 in indirect dependency (informational only)", timestamp: "12:05:50" },
-  { lineNumber: 35, content: "\x1b[32m[success]\x1b[0m No critical or high vulnerabilities found", timestamp: "12:05:58" },
-  { lineNumber: 36, content: "", timestamp: "" },
-  { lineNumber: 37, content: "\x1b[1m\x1b[36m=== Deploying to Staging ===\x1b[0m", timestamp: "12:06:00" },
-  { lineNumber: 38, content: "  Pushing image to registry...", timestamp: "12:06:02" },
-  { lineNumber: 39, content: "\x1b[32m[success]\x1b[0m Image pushed: registry.nexusops.dev/nexus-api:a1b2c3d", timestamp: "12:06:18" },
-  { lineNumber: 40, content: "  Updating Kubernetes deployment...", timestamp: "12:06:20" },
-  { lineNumber: 41, content: "  Waiting for rollout to complete...", timestamp: "12:06:25" },
-  { lineNumber: 42, content: "  deployment.apps/nexus-api successfully rolled out", timestamp: "12:06:43" },
-  { lineNumber: 43, content: "  Running health check on https://staging-api.nexusops.dev/health", timestamp: "12:06:44" },
-  { lineNumber: 44, content: "\x1b[32m[success]\x1b[0m Health check passed (response time: 23ms)", timestamp: "12:06:51" },
-  { lineNumber: 45, content: "", timestamp: "" },
-  { lineNumber: 46, content: "\x1b[1m\x1b[32m=== Pipeline Complete ===\x1b[0m", timestamp: "12:06:51" },
-  { lineNumber: 47, content: "\x1b[32m[success]\x1b[0m All stages passed in 4m 5s", timestamp: "12:06:51" },
-];
-
-export default function PipelineDetailPage() {
-  const [activeStepId, setActiveStepId] = useState<string>("step-2-3");
-  const [copied, setCopied] = useState(false);
-
-  const handleStepClick = (_stageId: string, stepId: string) => {
-    setActiveStepId(stepId);
-  };
-
-  const copyCommitHash = () => {
-    navigator.clipboard.writeText(pipeline.commit);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
+  const save = (artifact: Artifact) =>
+    action.run(async () => {
+      const response = await client.fetch(`/api/v1${path}/artifacts/${artifact.id}`);
+      const url = URL.createObjectURL(await response.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = artifact.path.split("/").pop() ?? "artifact";
+      a.click();
+      URL.revokeObjectURL(url);
+    });
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div>
-        <Link
-          href="/pipelines"
-          className="mb-4 inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition-colors"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          Back to Pipelines
-        </Link>
-
-        <div className="flex items-start justify-between">
-          <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-xl font-bold tracking-tight">
-                Pipeline #{pipeline.id.split("-")[1]}
-              </h1>
-              <Badge variant={getStatusBadgeVariant(pipeline.status)} dot>
-                {pipeline.status}
-              </Badge>
-            </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {pipeline.commitMessage}
-            </p>
-            <div className="mt-3 flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
-              <span className="flex items-center gap-1">
-                <GitBranch className="h-3 w-3" />
-                {pipeline.branch}
-              </span>
-              <button
-                onClick={copyCommitHash}
-                className="flex items-center gap-1 font-mono hover:text-foreground transition-colors"
-              >
-                <GitCommit className="h-3 w-3" />
-                {truncateHash(pipeline.commit)}
-                {copied ? (
-                  <Check className="h-3 w-3 text-nexus-green-400" />
-                ) : (
-                  <Copy className="h-3 w-3" />
+    <Loaded from={run}>
+      {(r) => {
+        const live = r.status === "running" || r.status === "pending";
+        const shown = step ? lines.filter((l) => l.step_name === step) : lines;
+        return (
+          <>
+            <PageHeader
+              title={
+                <span className="flex flex-wrap items-center gap-3">
+                  <Link href={`/projects/${r.project_id}`} className="hover:underline">
+                    {r.project_id}
+                  </Link>
+                  #{r.number}
+                  <StatusBadge status={r.status} />
+                </span>
+              }
+              description={
+                <>
+                  {r.commit_message && <p>{r.commit_message}</p>}
+                  <p>
+                    {r.branch} {r.commit && <span className="font-mono">{shortHash(r.commit)}</span>}, {r.event} by{" "}
+                    {r.triggered_by}, {formatDate(r.created_at)}
+                    {r.started_at && `, ${between(r.started_at, r.finished_at)}`}
+                  </p>
+                </>
+              }
+            >
+              {live ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={action.busy}
+                  onClick={() => void action.run(() => client.post(`${path}/cancel`)).then(run.reload)}
+                >
+                  Cancel
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={action.busy}
+                  onClick={() =>
+                    void action.run(async () => {
+                      const next = await client.post<Run>(`${path}/retry`);
+                      router.push(`/pipelines/${next.id}`);
+                    })
+                  }
+                >
+                  Run again
+                </Button>
+              )}
+            </PageHeader>
+            <ErrorNote>{action.error}</ErrorNote>
+            {r.error && <ErrorNote>{r.error}</ErrorNote>}
+            {r.image && (
+              <p className="break-all text-sm text-muted-foreground">
+                Built <span className="font-mono text-foreground">{r.image}</span>
+                {r.deployment_id && " and started its deployment"}.
+              </p>
+            )}
+            <div className="grid gap-6 xl:grid-cols-[20rem_minmax(0,1fr)]">
+              <div className="space-y-6">
+                <Section title="Steps">
+                  {r.steps.length === 0 && <Empty>{live ? "Waiting for a free place." : "No step has run."}</Empty>}
+                  {r.steps.map((s) => (
+                    <button
+                      key={`${s.stage_name}/${s.step_name}`}
+                      aria-pressed={step === s.step_name}
+                      onClick={() => setStep(step === s.step_name ? "" : s.step_name)}
+                      className={cn(
+                        "flex w-full items-center gap-3 border-t border-border/50 px-6 py-3 text-left text-sm hover:bg-accent/30",
+                        step === s.step_name && "bg-accent/50"
+                      )}
+                    >
+                      <StepIcon status={s.status} />
+                      <span className="min-w-0 flex-1 truncate">
+                        {s.stage_name && <span className="text-muted-foreground">{s.stage_name} / </span>}
+                        {s.step_name}
+                      </span>
+                      {s.duration > 0 && (
+                        <span className="text-xs text-muted-foreground">{formatDuration(s.duration / 1e9)}</span>
+                      )}
+                    </button>
+                  ))}
+                </Section>
+                {artifacts.data && artifacts.data.length > 0 && (
+                  <Section title="Artifacts">
+                    {artifacts.data.map((a) => (
+                      <Row key={a.id}>
+                        <span className="min-w-0 flex-1 truncate text-sm">
+                          {a.path.split("/").pop()}{" "}
+                          <span className="text-xs text-muted-foreground">{formatBytes(a.size)}</span>
+                        </span>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Download ${a.path.split("/").pop()}`}
+                          onClick={() => void save(a)}
+                        >
+                          <Download size={14} />
+                        </Button>
+                      </Row>
+                    ))}
+                  </Section>
                 )}
-              </button>
-              <span className="flex items-center gap-1">
-                <User className="h-3 w-3" />
-                {pipeline.triggeredBy}
-              </span>
-              <span className="flex items-center gap-1">
-                <Clock className="h-3 w-3" />
-                {formatDuration(pipeline.duration)}
-              </span>
-              <span>{formatDate(pipeline.startedAt)}</span>
+              </div>
+              <Section title={step ? `Output of ${step}` : "Output"}>
+                <Output
+                  empty={live ? "Waiting for output." : "There is no output."}
+                  lines={shown.map((l) => ({
+                    prefix: step ? undefined : l.step_name,
+                    text: l.line,
+                    tone: l.stream === "stderr" ? "warn" : undefined,
+                  }))}
+                />
+              </Section>
             </div>
-          </div>
-          <div className="flex items-center gap-2">
-            {pipeline.status === "failed" && (
-              <Button size="sm" variant="outline">
-                <RotateCcw className="mr-2 h-3.5 w-3.5" />
-                Retry
-              </Button>
-            )}
-            {pipeline.status === "running" && (
-              <Button size="sm" variant="destructive">
-                <XCircle className="mr-2 h-3.5 w-3.5" />
-                Cancel
-              </Button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Stage Visualization */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Stages</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <StageViewer
-            stages={stages}
-            activeStepId={activeStepId}
-            onStepClick={handleStepClick}
-          />
-        </CardContent>
-      </Card>
-
-      {/* Build Log */}
-      <div>
-        <h2 className="text-base font-semibold mb-3">Build Output</h2>
-        <BuildLog
-          lines={mockLogLines}
-          title={`Build Log - ${stages.find((s) =>
-            s.steps.find((st) => st.id === activeStepId)
-          )?.name || "Pipeline"} / ${stages
-            .flatMap((s) => s.steps)
-            .find((st) => st.id === activeStepId)?.name || "Output"}`}
-          streaming={pipeline.status === "running"}
-          maxHeight="500px"
-        />
-      </div>
-    </div>
+          </>
+        );
+      }}
+    </Loaded>
   );
 }

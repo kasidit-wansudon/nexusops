@@ -54,5 +54,9 @@ docker-compose.override.yml
 # Logs
 *.log
 
-# Build cache
-/tmp/nexusops/
+
+# Data of a local server
+/data/
+
+# Lock files belong to the project, whatever a global ignore file says
+!package-lock.json
