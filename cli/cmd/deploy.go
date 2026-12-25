@@ -89,6 +89,9 @@ func (a *app) finish(cmd *cobra.Command, d platform.Deployment, detach bool) err
 	if d.Status != platform.DeployActive {
 		return fmt.Errorf("the deployment %s: %s", d.Status, d.Error)
 	}
+	if d.Error != "" {
+		return fmt.Errorf("v%d is running, but not as it should: %s", d.Version, d.Error)
+	}
 	fmt.Fprintf(out, "v%d is running: %s\n", d.Version, d.URL)
 	return nil
 }

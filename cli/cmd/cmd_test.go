@@ -108,6 +108,10 @@ func TestDeployUsesTheProjectFileAndWaits(t *testing.T) {
 	f.replies["GET /api/v1/deployments/d1"] = `{"id":"d1","version":4,"status":"failed","error":"replica 1 is not healthy"}`
 	_, err = run("", "deploy", "--image", "shop:2")
 	assert.ErrorContains(t, err, "replica 1 is not healthy")
+
+	f.replies["GET /api/v1/deployments/d1"] = `{"id":"d1","version":4,"status":"active","error":"no space left on device"}`
+	_, err = run("", "deploy", "--image", "shop:2")
+	assert.ErrorContains(t, err, "not as it should: no space left on device")
 }
 
 func TestErrorsOfTheServerAreShown(t *testing.T) {
