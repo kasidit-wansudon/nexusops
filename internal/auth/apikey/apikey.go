@@ -171,6 +171,15 @@ func (m *Manager) Revoke(keyID string) error {
 	return nil
 }
 
+// Renew lets a key be valid for the full time from now on.
+func (m *Manager) Renew(keyID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if key := m.keys[keyID]; key != nil {
+		key.ExpiresAt = time.Now().UTC().Add(defaultTTL)
+	}
+}
+
 // Get returns a key by its ID, without the plaintext.
 func (m *Manager) Get(keyID string) (*APIKey, bool) {
 	m.mu.RLock()

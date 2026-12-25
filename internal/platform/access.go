@@ -44,6 +44,7 @@ func (s *Service) prepareUsers() (newKey string, err error) {
 			_ = s.keys.Revoke(old)
 		}
 		s.state.AdminKeyID = key.ID
+		s.keys.Renew(key.ID)
 		return "", nil
 	}
 	if k, ok := s.keys.Get(s.state.AdminKeyID); ok && !k.Revoked && time.Now().Before(k.ExpiresAt) {

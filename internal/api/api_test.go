@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -660,4 +661,18 @@ func TestHealthAndReady(t *testing.T) {
 	i := install(t)
 	assert.Equal(t, 200, i.call("", "GET", "/health", nil, nil))
 	assert.Equal(t, 200, i.call("", "GET", "/ready", nil, nil))
+}
+
+// Whoever has no other way to sign in must not be locked out after a year.
+func TestAdminKeyOfTheSettingsDoesNotExpire(t *testing.T) {
+	i := install(t)
+	i.stop()
+	path := filepath.Join(i.cfg.DataDir, "state.json")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	old := regexp.MustCompile(`"expires_at": "[^"]*"`).ReplaceAll(data, []byte(`"expires_at": "2020-01-01T00:00:00Z"`))
+	require.NotEqual(t, string(data), string(old))
+	require.NoError(t, os.WriteFile(path, old, 0o600))
+	i.start()
+	assert.Equal(t, 200, i.admins("GET", "/api/v1/me", nil, nil))
 }

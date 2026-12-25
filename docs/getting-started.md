@@ -51,6 +51,9 @@ Users in `NEXUS_ALLOWED_USERS` get the role named there again at every start.
 A user has one role on the platform, for all projects, and can have a higher one in a project or
 through the team of a project. Whoever creates a project owns it.
 
+API keys are valid for one year. That includes the admin key the server makes at its first start; when
+it has expired, the next start makes a new one and prints it.
+
 Somebody who may deploy can deploy an image that prints the variables. Give the role developer
 only to people who may know them.
 
@@ -62,7 +65,7 @@ only to people who may know them.
 | `NEXUS_DATA_DIR` | `./data` | state, artifacts, cache, logs of pipelines |
 | `NEXUS_PUBLIC_URL` | `http://localhost:<port>` | address for browsers |
 | `NEXUS_FRONTEND_URL` | `http://localhost:3000` | address of the dashboard |
-| `NEXUS_ADMIN_KEY` | made at the first start | at least 24 characters, starting with `nxo_` |
+| `NEXUS_ADMIN_KEY` | made at the first start | at least 24 characters, starting with `nxo_`; valid as long as it is set |
 | `NEXUS_SECRET_KEY` | `secret.key` in the data directory | encrypts variables; changing it makes them unreadable |
 | `NEXUS_SESSION_TTL` | `24h` | |
 | `NEXUS_WEBHOOK_SECRET` | | |

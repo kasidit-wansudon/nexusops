@@ -176,6 +176,12 @@ func (s *Service) Check(ctx context.Context) {
 		s.removeLeftovers(ctx)
 	}
 	s.Sessions.Cleanup()
+	if s.cfg.AdminKey != "" {
+		// The key from the settings is valid for as long as it stands there.
+		s.mu.Lock()
+		s.keys.Renew(s.state.AdminKeyID)
+		s.mu.Unlock()
+	}
 }
 
 // checkDeployment works on a copy and writes the result into the original, if
